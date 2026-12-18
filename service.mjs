@@ -1,0 +1,857 @@
+// Armor 页面的本地服务：随插件宿主启动，负责页面、配置、状态和开关。
+// 改写本体在 opencode.mjs 的 fetch 里；这里只读写同一份 config.json / 缓存 / 日志。
+import http from "node:http";
+import { RELA_HOMEPAGE, RELA_QQ_GROUP, openRelaHomepage, openRelaQQGroup, renderRelayHubBrand } from "./relayhub-brand.mjs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync, openSync, writeSync, fsyncSync, closeSync, renameSync, unlinkSync } from "node:fs";
+import { randomBytes, randomUUID, createHash } from "node:crypto";
+import { join } from "node:path";
+import { redactSecrets, dayKey, timeMs } from "./privacy.mjs";
+import { PERSONAS, PERSONA_PROMPT_LIMIT, normalizePersonaMode } from "./personas.mjs";
+
+const PACKAGE_VERSION = (() => {
+  try { return String(JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")).version || "unknown"); }
+  catch { return "unknown"; }
+})();
+const PACKAGE_NAME = (() => {
+  try { return String(JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")).name || ""); }
+  catch { return ""; }
+})();
+const UI_HTML = (() => {
+  try { return renderRelayHubBrand(readFileSync(new URL("./page/ui.html", import.meta.url), "utf8")).replace("__ARMOR_PERSONAS__", () => JSON.stringify(PERSONAS).replace(/</g, "\\u003c")); }
+  catch { return '<!doctype html><meta charset="utf-8"><body style="font:14px system-ui;padding:24px">UI 文件缺失：page/ui.html</body>'; }
+})();
+
+// 临时文件 → fsync → rename：进程被杀或写一半断电时留下的是旧文件，不是半个 JSON。
+// tmp 带 pid + 随机后缀，避免并发写入互相踩；rename 在 Windows 上以 REPLACE_EXISTING 覆盖。
+export function writeJsonAtomic(file, value) {
+  const text = JSON.stringify(value, null, 2);
+  const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+  let fd;
+  try {
+    fd = openSync(tmp, "w");
+    writeSync(fd, text);
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = undefined;
+    renameSync(tmp, file);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) { try { closeSync(fd); } catch {} }
+    try { unlinkSync(tmp); } catch {}
+  }
+}
+
+let server = null;
+let activeSpec = "";
+let activeHome = "";
+
+// 同一次插件生命周期里，模块加载（默认目录）与插件初始化（rewriter.home / servicePort）会各调用一次。
+// 参数相同直接复用；目录或端口不同就把旧服务换掉，否则页面会一直读旧目录或旧端口。
+export function startArmorService({ home, port, providerId = "", fallbackModels = [] }) {
+  const serviceSpec = `${home}\u0000${port}`;
+  if (server && server.listening) {
+    const reuses = activeHome === home && (activeSpec === serviceSpec || server.address()?.port === port);
+    if (reuses) {
+      activeSpec = serviceSpec;
+      return server;
+    }
+  }
+  const previous = server;
+  server = null;
+  activeSpec = "";
+  activeHome = "";
+  try { mkdirSync(home, { recursive: true }); } catch {}
+  // Magpie 把插件页放在 sandbox="allow-scripts" 的 iframe 里，页面来源是字符串 "null"。
+  // 只凭来源放行 null，任意网页的沙箱 iframe 都能读到改写记录；所以页面接口要带令牌：
+  // 令牌持久化在 home 下（0600），重启后不变，页面重载后旧令牌仍然有效。
+  const tokenFile = join(home, "page-token");
+  let pageToken = "";
+  try { pageToken = readFileSync(tokenFile, "utf8").trim(); } catch {}
+  if (!/^[0-9a-f]{48}$/.test(pageToken)) {
+    pageToken = randomBytes(24).toString("hex");
+    try { writeFileSync(tokenFile, pageToken, { mode: 0o600 }); chmodSync(tokenFile, 0o600); } catch {}
+  }
+  const TOKEN_HEADER = "x-armor-token";
+  const UI_HTML_TOKENIZED = UI_HTML.replace("<head>", `<head><script>window.__ARMOR_PAGE_TOKEN__=${JSON.stringify(pageToken)}</script>`);
+  const configFile = join(home, "config.json");
+  const cacheFile = join(home, "rewrites.json");
+  const logFile = join(home, "rewrites.jsonl");
+  const timingsFile = join(home, "timings.jsonl");
+  const DEFAULTS = {
+    personaId: "auto",
+    personaPrompt: "",
+    promptEnabled: true,
+    promptMode: "prepend",
+    dedupeConcurrent: false,
+    logRetentionDays: 0,
+    dailyTokenLimit: 0,
+    budgetEnforce: false,
+    targets: ["*"],
+    pageCatalogTtl: 15,
+    pageLogLimit: 20,
+  };
+
+  const pageChoices = {
+    promptMode: ["prepend", "append", "strip"],
+    pageCatalogTtl: [0, 15, 60, 300],
+    pageLogLimit: [5, 10, 20],
+    logRetentionDays: [0, 1, 7, 30],
+  };
+  const BOOL_KEYS = ["dedupeConcurrent", "budgetEnforce", "promptEnabled"];
+  const CONFIG_KEYS = Object.keys(DEFAULTS);
+  const configRevisionOf = (raw) => createHash("sha256").update(String(raw || "")).digest("hex").slice(0, 12);
+  const readConfigInfo = () => {
+    let raw = "", parsed = null, exists = false, valid = true, error = "";
+    try {
+      const st = statSync(configFile, { throwIfNoEntry: false });
+      exists = !!st;
+      if (st) {
+        raw = readFileSync(configFile, "utf8");
+        parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("config must be a JSON object");
+      }
+    } catch (err) { valid = false; error = String(err?.message || err); parsed = null; }
+    const config = valid ? { ...DEFAULTS, ...(parsed || {}) } : { ...DEFAULTS };
+    if (valid) {
+      config.promptMode = normalizePersonaMode(config.promptMode);
+      if (!Array.isArray(config.targets)) config.targets = DEFAULTS.targets;
+      if (!PERSONAS.some(item => item.id === config.personaId)) config.personaId = DEFAULTS.personaId;
+      if (typeof config.personaPrompt !== "string" || config.personaPrompt.length > PERSONA_PROMPT_LIMIT) config.personaPrompt = DEFAULTS.personaPrompt;
+      for (const [key, choices] of Object.entries(pageChoices)) {
+        if (!choices.includes(config[key])) config[key] = DEFAULTS[key];
+      }
+      for (const key of BOOL_KEYS) if (typeof config[key] !== "boolean") config[key] = DEFAULTS[key];
+      if (!Number.isSafeInteger(config.dailyTokenLimit) || config.dailyTokenLimit < 0) config.dailyTokenLimit = DEFAULTS.dailyTokenLimit;
+    }
+    return { config, revision: configRevisionOf(raw), exists, valid, error };
+  };
+  const readConfig = () => readConfigInfo().config;
+  const publicConfigOf = (config) => {
+    const out = {};
+    for (const key of CONFIG_KEYS) if (Object.hasOwn(config, key)) out[key] = key === "targets" ? [...config[key]] : config[key];
+    return out;
+  };
+  // 页面保存与配置导入共用同一套校验：坏数据不落盘，未知字段被忽略/保留由 base 决定。
+  const applyConfigPatch = (base, patch) => {
+    if (!patch || typeof patch !== "object" || Array.isArray(patch)) throw new Error("invalid config");
+    const next = publicConfigOf(base);
+    if (Object.hasOwn(patch, "personaId")) {
+      if (!PERSONAS.some(item => item.id === patch.personaId)) throw new Error("invalid personaId");
+      next.personaId = patch.personaId;
+    }
+    if (Object.hasOwn(patch, "personaPrompt")) {
+      if (typeof patch.personaPrompt !== "string" || patch.personaPrompt.length > PERSONA_PROMPT_LIMIT) throw new Error("invalid personaPrompt");
+      next.personaPrompt = patch.personaPrompt;
+    }
+    for (const [key, choices] of Object.entries(pageChoices)) {
+      if (!Object.hasOwn(patch, key)) continue;
+      const value = key === "promptMode" && patch[key] === "replace" ? "prepend" : patch[key];
+      if (!choices.includes(value)) throw new Error(`invalid ${key}`);
+      next[key] = value;
+    }
+    for (const key of BOOL_KEYS) {
+      if (!Object.hasOwn(patch, key)) continue;
+      if (typeof patch[key] !== "boolean") throw new Error(`invalid ${key}`);
+      next[key] = patch[key];
+    }
+    if (Object.hasOwn(patch, "dailyTokenLimit")) {
+      if (!Number.isSafeInteger(patch.dailyTokenLimit) || patch.dailyTokenLimit < 0 || patch.dailyTokenLimit > 1e12) throw new Error("invalid dailyTokenLimit");
+      next.dailyTokenLimit = patch.dailyTokenLimit;
+    }
+    if (Object.hasOwn(patch, "targets")) {
+      if (!Array.isArray(patch.targets)) throw new Error("invalid targets");
+      next.targets = [...new Set(patch.targets.map(String))];
+    }
+    for (const key of BOOL_KEYS) if (typeof next[key] !== "boolean") throw new Error("invalid config");
+    return next;
+  };
+  try {
+    if (!existsSync(configFile)) writeJsonAtomic(configFile, DEFAULTS);
+  } catch {}
+
+  let modelsAt = 0;
+  let modelsCache = { all: [], targets: [] };
+  const fallbackTargets = fallbackModels.map((id) => ({ id, label: id }));
+  let modelsPending;
+  function listModels(ttl, refresh = false) {
+    if (modelsPending) return modelsPending;
+    if (!refresh && modelsAt && Date.now() - modelsAt < ttl * 1000) return modelsCache;
+    modelsPending = loadModels().finally(() => { modelsPending = null; });
+    return modelsPending;
+  }
+  async function loadModels() {
+    try {
+      const res = await fetch("http://127.0.0.1:3425/v1/models", { signal: AbortSignal.timeout(5000) });
+      if (!res.ok) throw new Error(`catalog HTTP ${res.status}`);
+      const data = await res.json();
+      if (!Array.isArray(data?.data)) throw new Error("invalid catalog");
+      const prefix = providerId ? providerId + "/" : "";
+      const all = data.data.map((m) => {
+        const id = String(m.id);
+        const armor = !!prefix && id.startsWith(prefix);
+        return {
+          id,
+          label: String(m.display_name || m.id),
+          armor,
+          bare: armor ? id.slice(prefix.length) : id.replace(/\//g, "-"),
+        };
+      });
+      const targets = [];
+      const seen = new Set();
+      for (const m of all) {
+        if (!m.armor) continue;
+        if (seen.has(m.bare)) continue;
+        seen.add(m.bare);
+        targets.push({ id: m.bare, label: m.label });
+      }
+      // magpie web's /v1/models may not list armor/-prefixed models; fall back to
+      // the upstream catalog so the page still has targets to select.
+      if (!targets.length) {
+        for (const m of all) {
+          if (seen.has(m.bare)) continue;
+          seen.add(m.bare);
+          targets.push({ id: m.bare, label: m.label });
+        }
+      }
+      modelsCache = { all, targets: targets.length ? targets : fallbackTargets, stale: false };
+      modelsAt = Date.now();
+    } catch {
+      modelsAt = 0;
+      modelsCache = modelsCache.all.length ? { ...modelsCache, stale: true }
+        : { all: fallbackTargets, targets: fallbackTargets, stale: true };
+    }
+    return modelsCache;
+  }
+
+  const readLog = (limit) => {
+    const log = [];
+    try {
+      const lines = readFileSync(logFile, "utf8").trimEnd().split("\n");
+      for (let i = lines.length - 1; i >= 0 && log.length < limit; i--) {
+        try {
+          const row = JSON.parse(lines[i]);
+          if (row && typeof row === "object") {
+            if (typeof row.original === "string") row.original = redactSecrets(row.original);
+            if (typeof row.rewritten === "string") row.rewritten = redactSecrets(row.rewritten);
+          }
+          log.push(row);
+        } catch {}
+      }
+    } catch {}
+    return log;
+  };
+  const cacheCount = () => {
+    try { return Object.keys(JSON.parse(readFileSync(cacheFile, "utf8"))).length; } catch { return 0; }
+  };
+  // 缓存里的改写结果也要能列出来：旧条目是纯字符串，新条目带原文、时间与改写模型。
+  const readCache = (limit) => {
+    let stored;
+    try { stored = JSON.parse(readFileSync(cacheFile, "utf8")); } catch { return []; }
+    if (!stored || typeof stored !== "object") return [];
+    const rows = [];
+    for (const [key, value] of Object.entries(stored)) {
+      const entry = typeof value === "string" ? { rewritten: value } : value;
+      if (!entry || typeof entry !== "object" || typeof entry.rewritten !== "string" || !entry.rewritten) continue;
+      rows.push({
+        key: String(key).slice(0, 12),
+        original: typeof entry.original === "string" ? redactSecrets(entry.original) : "",
+        rewritten: redactSecrets(entry.rewritten),
+        at: Number(entry.at) || 0,
+        model: typeof entry.model === "string" ? entry.model : "",
+      });
+    }
+    rows.sort((a, b) => b.at - a.at);
+    return rows.slice(0, limit);
+  };
+  // 旧客户端仍拿到完整状态。页面按需读取，保存配置不等待模型目录。
+  // 配置视图额外带上 revision：页面据此发现其他进程/手工修改并热同步。
+  const payload = async (view, refresh = false) => {
+    const info = readConfigInfo();
+    const config = info.config;
+    if (view === "config") return { config, revision: info.revision };
+    if (view === "log") return { cache: cacheCount(), log: readLog(config.pageLogLimit), cached: readCache(config.pageLogLimit) };
+    const models = await listModels(config.pageCatalogTtl, refresh);
+    const catalog = { models: models.all, targets: models.targets };
+    if (view === "catalog") return { ...catalog, stale: models.stale };
+    return { config, ...catalog, cache: cacheCount(), log: readLog(20) };
+  };
+
+  // 只对回环页面开放读取；不再下发通配 CORS，避免任意网页读改写日志。
+  const CORS = {
+    "access-control-allow-methods": "GET, POST, OPTIONS",
+    "access-control-allow-headers": "content-type, x-armor-token",
+    "access-control-expose-headers": "x-armor-boot",
+    "access-control-max-age": "600",
+  };
+  const LOOPBACK_ORIGIN = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i;
+  function corsHeaders(req, preflight = false) {
+    const origin = String(req.headers.origin || "");
+    // null 来源（沙箱 iframe）只有在带上本次页面令牌时才回显 CORS 头。
+    const authorized = preflight || req.headers[TOKEN_HEADER] === pageToken;
+    if (origin && (LOOPBACK_ORIGIN.test(origin) || (origin === "null" && authorized))) {
+      return { ...CORS, "access-control-allow-origin": origin, vary: "Origin" };
+    }
+    return CORS;
+  }
+  // ---- 性能聚合 / 数据管理 / 健康检查 -------------------------------------
+  const sizeOf = (file) => { try { return statSync(file).size; } catch { return 0; } };
+  const countLines = (file) => {
+    try { const text = readFileSync(file, "utf8"); return text ? text.trimEnd().split("\n").filter(Boolean).length : 0; }
+    catch { return 0; }
+  };
+  const countJsonEntries = (file) => {
+    try { const obj = JSON.parse(readFileSync(file, "utf8")); return obj && typeof obj === "object" ? Object.keys(obj).length : 0; }
+    catch { return 0; }
+  };
+  const readTimings = () => {
+    const rows = [];
+    try {
+      const lines = readFileSync(timingsFile, "utf8").trimEnd().split("\n");
+      for (let i = Math.max(0, lines.length - 5000); i < lines.length; i++) {
+        try {
+          const row = JSON.parse(lines[i]);
+          if (row && row.event === "stream_timing") rows.push(row);
+        } catch {}
+      }
+    } catch {}
+    return rows;
+  };
+  const tokenTotal = (row) => {
+    const num = (v) => Number.isFinite(Number(v)) ? Math.max(0, Number(v)) : 0;
+    const prompt = row && row.promptTokens != null ? num(row.promptTokens)
+      : row && row.cachedTokens != null ? num(row.cachedTokens) : 0;
+    return prompt + (row && row.completionTokens != null ? num(row.completionTokens) : 0);
+  };
+  const round = (n, digits = 2) => Number.isFinite(n) ? Math.round(n * 10 ** digits) / 10 ** digits : null;
+  const percentileOf = (values, p) => {
+    const list = values.filter(Number.isFinite).sort((a, b) => a - b);
+    if (!list.length) return null;
+    const idx = Math.min(list.length - 1, Math.max(0, Math.ceil((p / 100) * list.length) - 1));
+    return list[idx];
+  };
+  const latencyStats = (values) => {
+    const list = values.filter(Number.isFinite);
+    if (!list.length) return { p50: null, p95: null, avg: null, count: 0 };
+    return {
+      p50: round(percentileOf(list, 50)),
+      p95: round(percentileOf(list, 95)),
+      avg: round(list.reduce((a, b) => a + b, 0) / list.length),
+      count: list.length,
+    };
+  };
+  const statusOfRow = (row) => {
+    const outcome = String(row?.outcome || "");
+    if (row?.truncated === true && (outcome === "ok" || outcome === "")) return "truncated";
+    if (row?.empty === true || outcome === "empty") return "empty";
+    if (outcome === "cancelled" || outcome === "aborted") return "cancelled";
+    if (outcome === "refused") return "refused";
+    if (outcome === "timeout" || row?.errorKind === "timeout" || /^http(408|504)$/.test(outcome)) return "timeout";
+    if (outcome === "error" || outcome === "net" || /^http\d+/.test(outcome)) return "failed";
+    if (outcome === "ok" || outcome === "") return "ok";
+    return "other";
+  };
+  const aggregateTimingRows = (rows) => {
+    const summary = {
+      requests: rows.length, ok: 0, refused: 0, empty: 0, truncated: 0, cancelled: 0, failed: 0, timeout: 0,
+      retries: 0, extraCalls: 0, ttftMs: null, totalMs: null, cacheHitRate: null, avgCacheRatio: null,
+      promptTokens: 0, cachedTokens: 0, completionTokens: 0, cacheTokenRate: null,
+    };
+    const ttfts = [], totals = [], ratios = [];
+    let usageRows = 0, cacheHits = 0;
+    for (const row of rows) {
+      const status = statusOfRow(row);
+      if (Object.hasOwn(summary, status)) summary[status] += 1;
+      const attempts = Math.max(1, Number(row.attempts) || 1);
+      summary.retries += attempts - 1;
+      if (row.ttftMs !== null && row.ttftMs !== undefined && Number.isFinite(Number(row.ttftMs))) ttfts.push(Number(row.ttftMs));
+      if (row.totalMs !== null && row.totalMs !== undefined && Number.isFinite(Number(row.totalMs))) totals.push(Number(row.totalMs));
+      const prompt = row.promptTokens !== null && row.promptTokens !== undefined && Number.isFinite(Number(row.promptTokens)) ? Math.max(0, Number(row.promptTokens)) : null;
+      const cached = row.cachedTokens !== null && row.cachedTokens !== undefined && Number.isFinite(Number(row.cachedTokens)) ? Math.max(0, Number(row.cachedTokens)) : null;
+      const completion = row.completionTokens !== null && row.completionTokens !== undefined && Number.isFinite(Number(row.completionTokens)) ? Math.max(0, Number(row.completionTokens)) : null;
+      if (prompt != null) summary.promptTokens += prompt;
+      if (cached != null) summary.cachedTokens += cached;
+      if (completion != null) summary.completionTokens += completion;
+      if (prompt != null || cached != null) { usageRows += 1; if ((cached || 0) > 0) cacheHits += 1; }
+      if (row.cacheRatio !== null && row.cacheRatio !== undefined && Number.isFinite(Number(row.cacheRatio))) ratios.push(Number(row.cacheRatio));
+    }
+    summary.extraCalls = summary.retries;
+    summary.ttftMs = latencyStats(ttfts);
+    summary.totalMs = latencyStats(totals);
+    summary.cacheHitRate = usageRows ? round(cacheHits / usageRows, 4) : null;
+    summary.avgCacheRatio = ratios.length ? round(ratios.reduce((a, b) => a + b, 0) / ratios.length, 4) : null;
+    summary.cacheTokenRate = summary.promptTokens > 0 ? round(summary.cachedTokens / summary.promptTokens, 4) : null;
+    return summary;
+  };
+  const WINDOW_MS = { "1h": 3600e3, "24h": 86400e3, "7d": 7 * 86400e3 };
+  const rowTime = (row) => timeMs(row?.at ?? row?.t ?? row?.ts ?? 0);
+  const buildPerf = (windowKey = "24h") => {
+    const win = Object.hasOwn(WINDOW_MS, windowKey) || windowKey === "all" ? windowKey : "24h";
+    const allRows = readTimings();
+    const now = Date.now();
+    const span = WINDOW_MS[win] || 0;
+    const windowRows = allRows.filter((row) => {
+      if (win === "all") return true;
+      const at = rowTime(row);
+      return at > 0 && now - at <= span;
+    });
+    const rewriteCalls = windowRows.filter((row) => row.kind === "rewrite").length;
+    const rows = windowRows.filter((row) => row.kind !== "rewrite");
+    rows.sort((a, b) => rowTime(b) - rowTime(a));
+    const summary = aggregateTimingRows(rows);
+    summary.rewriteCalls = rewriteCalls;
+    summary.extraCalls = summary.retries + rewriteCalls;
+    const byModel = new Map();
+    for (const row of rows) {
+      const key = String(row.model || "unknown");
+      if (!byModel.has(key)) byModel.set(key, []);
+      byModel.get(key).push(row);
+    }
+    const models = [...byModel.entries()].map(([model, list]) => ({ model, ...aggregateTimingRows(list) }))
+      .sort((a, b) => b.requests - a.requests || a.model.localeCompare(b.model));
+    const numOrNull = (value) => value !== null && value !== undefined && Number.isFinite(Number(value)) ? Number(value) : null;
+    const recent = rows.slice(0, 20).map((row) => ({
+      at: String(row.at || row.t || row.ts || ""),
+      requestId: String(row.requestId || ""),
+      model: String(row.model || ""),
+      stream: row.stream !== false,
+      outcome: String(row.outcome || ""),
+      status: statusOfRow(row),
+      ttftMs: numOrNull(row.ttftMs),
+      totalMs: numOrNull(row.totalMs),
+      attempts: Math.max(1, Number(row.attempts) || 1),
+      promptTokens: numOrNull(row.promptTokens),
+      cachedTokens: numOrNull(row.cachedTokens),
+      completionTokens: numOrNull(row.completionTokens),
+      cacheRatio: numOrNull(row.cacheRatio),
+      finishReason: String(row.finishReason || ""),
+      chars: Number.isFinite(Number(row.chars)) ? Number(row.chars) : 0,
+      truncated: row.truncated === true,
+      empty: row.empty === true,
+    }));
+    const config = readConfig();
+    const today = dayKey();
+    const todayRows = allRows.filter((row) => {
+      const at = rowTime(row);
+      return at > 0 && dayKey(at) === today;
+    });
+    const usedToday = todayRows.reduce((sum, row) => sum + tokenTotal(row), 0);
+    const limit = Number.isFinite(Number(config.dailyTokenLimit)) ? Math.max(0, Number(config.dailyTokenLimit)) : 0;
+    const budget = {
+      dailyTokenLimit: limit,
+      budgetEnforce: config.budgetEnforce === true,
+      usedToday,
+      requestsToday: todayRows.length,
+      ratio: limit > 0 ? round(usedToday / limit, 4) : null,
+      remaining: limit > 0 ? Math.max(0, limit - usedToday) : null,
+      enforced: config.budgetEnforce === true && limit > 0,
+    };
+    const alerts = [];
+    if (limit > 0) {
+      if (usedToday >= limit) {
+        alerts.push({
+          level: config.budgetEnforce === true ? "error" : "warn", code: "budget_exhausted",
+          message: config.budgetEnforce === true ? "今日 Token 已达上限，新的模型请求会被暂停。" : "今日 Token 已达上限（当前仅告警，未拦截请求）。",
+        });
+      } else if (usedToday >= limit * 0.8) {
+        alerts.push({ level: "warn", code: "budget_near", message: `今日 Token 已使用 ${Math.round((usedToday / limit) * 100)}%，接近每日上限。` });
+      }
+    }
+    if (summary.requests >= 5) {
+      const rate = (n) => n / summary.requests;
+      if (rate(summary.empty) >= 0.3) alerts.push({ level: "warn", code: "empty_rate", message: "当前时间窗内空回复比例较高，请检查上游超时或思考预算。" });
+      if (rate(summary.truncated) >= 0.3) alerts.push({ level: "warn", code: "truncated_rate", message: "当前时间窗内回答截断比例较高，可提高模型输出上限或减少思考占用。" });
+      if (rate(summary.failed + summary.timeout) >= 0.3) alerts.push({ level: "error", code: "error_rate", message: "当前时间窗内请求失败或超时比例较高，请检查网络、代理或上游状态。" });
+    }
+    return { window: win, generatedAt: new Date().toISOString(), summary, models, recent, budget, alerts };
+  };
+
+  const labRunsDir = join(home, "lab-runs");
+  const labDataStats = () => {
+    let bytes = 0, entries = 0;
+    try {
+      for (const name of readdirSync(labRunsDir)) {
+        if (!name.endsWith(".json")) continue;
+        entries += 1;
+        try { bytes += statSync(join(labRunsDir, name)).size; } catch {}
+      }
+    } catch {}
+    return { bytes, entries };
+  };
+  const dataStats = (config = readConfig()) => {
+    const lab = labDataStats();
+    const files = [
+      { id: "rewrites_log", bytes: sizeOf(logFile), entries: countLines(logFile) },
+      { id: "rewrites_cache", bytes: sizeOf(cacheFile), entries: countJsonEntries(cacheFile) },
+      { id: "timings", bytes: sizeOf(timingsFile), entries: countLines(timingsFile) },
+      { id: "lab_runs", bytes: lab.bytes, entries: lab.entries },
+      { id: "config", bytes: sizeOf(configFile), entries: existsSync(configFile) ? 1 : 0 },
+    ];
+    return {
+      totalBytes: files.reduce((sum, file) => sum + file.bytes, 0),
+      files,
+      retentionDays: Number(config.logRetentionDays) || 0,
+      incognito: config.incognito === true,
+    };
+  };
+  const writeTextSafe = (file, content) => {
+    try {
+      const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+      writeFileSync(tmp, content, { mode: 0o600 });
+      renameSync(tmp, file);
+      try { chmodSync(file, 0o600); } catch {}
+      return true;
+    } catch { return false; }
+  };
+  const pruneByRetention = (days) => {
+    const removed = { log: 0, cache: 0, timings: 0 };
+    const n = Number(days);
+    if (!Number.isFinite(n) || n <= 0) return removed;
+    const cutoff = Date.now() - n * 86400e3;
+    try {
+      if (existsSync(logFile)) {
+        const lines = readFileSync(logFile, "utf8").split("\n").filter((line) => line.trim());
+        const keep = [];
+        for (const line of lines) {
+          let row = null;
+          try { row = JSON.parse(line); } catch {}
+          const at = timeMs(row?.ts ?? row?.at ?? row?.time ?? row?.createdAt ?? 0);
+          if (row && at && at >= cutoff) keep.push(line);
+          else removed.log += 1;
+        }
+        if (removed.log > 0) writeTextSafe(logFile, keep.length ? keep.join("\n") + "\n" : "");
+      }
+    } catch {}
+    try {
+      if (existsSync(cacheFile)) {
+        const stored = JSON.parse(readFileSync(cacheFile, "utf8"));
+        if (stored && typeof stored === "object" && !Array.isArray(stored)) {
+          const keep = {};
+          for (const [key, value] of Object.entries(stored)) {
+            const at = timeMs(typeof value === "object" && value ? value.at : 0);
+            if (at && at < cutoff) removed.cache += 1;
+            else keep[key] = value;
+          }
+          if (removed.cache > 0) writeJsonAtomic(cacheFile, keep);
+        }
+      }
+    } catch {}
+    try {
+      if (existsSync(timingsFile)) {
+        const lines = readFileSync(timingsFile, "utf8").split("\n").filter((line) => line.trim());
+        const keep = [];
+        for (const line of lines) {
+          let row = null;
+          try { row = JSON.parse(line); } catch {}
+          const at = timeMs(row?.at ?? row?.t ?? row?.ts ?? 0);
+          if (row && at && at >= cutoff) keep.push(line);
+          else removed.timings += 1;
+        }
+        if (removed.timings > 0) writeTextSafe(timingsFile, keep.length ? keep.join("\n") + "\n" : "");
+      }
+    } catch {}
+    return removed;
+  };
+  const clearMetrics = () => writeTextSafe(timingsFile, "");
+  const buildHealth = () => {
+    const info = readConfigInfo();
+    const config = info.config;
+    const checks = [];
+    const suggestions = [];
+    const portNow = server?.address()?.port || port;
+    checks.push({
+      id: "page_service",
+      status: server?.listening ? "ok" : "warn",
+      title: "页面服务",
+      message: server?.listening ? `本地服务运行在 127.0.0.1:${portNow}。` : "页面服务尚未监听端口，可能端口被占用或正在重试。",
+    });
+    if (!server?.listening) suggestions.push(`确认 ${port} 端口未被其他进程长期占用。`);
+    checks.push({ id: "plugin_version", status: "ok", title: "插件版本", message: `当前运行版本 ${PACKAGE_VERSION}${PACKAGE_NAME ? `（${PACKAGE_NAME}）` : ""}。` });
+    if (!info.exists) {
+      checks.push({ id: "config_file", status: "warn", title: "配置文件", message: "尚未生成 config.json，当前使用默认设置。" });
+      suggestions.push("打开设置页并保存一次配置，确保配置文件落盘。");
+    } else if (!info.valid) {
+      checks.push({ id: "config_file", status: "error", title: "配置文件", message: `config.json 无法解析：${info.error}` });
+      suggestions.push("修正或重新保存 config.json 后刷新页面。");
+    } else {
+      checks.push({ id: "config_file", status: "ok", title: "配置文件", message: `配置有效，修订 ${info.revision}。` });
+    }
+    let writable = true;
+    try {
+      mkdirSync(home, { recursive: true });
+      const probe = join(home, `.health-${process.pid}-${Date.now()}.probe`);
+      writeFileSync(probe, "ok");
+      unlinkSync(probe);
+    } catch { writable = false; }
+    if (writable) checks.push({ id: "storage", status: "ok", title: "本地存储", message: `数据目录可读写：${home}` });
+    else {
+      checks.push({ id: "storage", status: "error", title: "本地存储", message: `数据目录不可写：${home}` });
+      suggestions.push("检查数据目录权限与磁盘空间。");
+    }
+    const timingRows = readTimings();
+    if (!timingRows.length) {
+      checks.push({ id: "timings", status: "info", title: "性能记录", message: "暂无计时记录；经过插件产生请求后会自动统计。" });
+    } else {
+      const last = timingRows[timingRows.length - 1];
+      checks.push({ id: "timings", status: "ok", title: "性能记录", message: `${timingRows.length} 条记录，最近一条 ${last.at || last.t || "时间未知"}。` });
+    }
+    if (!modelsAt && !modelsCache.all.length) {
+      checks.push({ id: "catalog", status: "info", title: "模型目录", message: "模型目录尚未加载，打开模型页会自动读取。" });
+    } else if (modelsCache.stale) {
+      checks.push({ id: "catalog", status: "warn", title: "模型目录", message: "模型目录刷新失败，正在使用缓存或备用列表。" });
+      suggestions.push("检查上游模型目录接口或稍后刷新模型目录。");
+    } else {
+      const age = modelsAt ? Math.max(0, Math.round((Date.now() - modelsAt) / 1000)) : 0;
+      checks.push({ id: "catalog", status: "ok", title: "模型目录", message: `已缓存 ${modelsCache.all.length} 个模型，${age} 秒前更新。` });
+    }
+    const personaEnabled = config.promptEnabled && config.promptMode !== "strip" && config.personaId !== "auto";
+    const needsPrompt = personaEnabled && config.personaId === "custom" && !config.personaPrompt.trim();
+    const personaActive = personaEnabled && !needsPrompt && config.targets.length > 0;
+    let personaMessage = "当前请求沿用原用户消息。";
+    if (needsPrompt) personaMessage = "自定义人格待填写。填写提示词后将应用于选中的模型。";
+    else if (personaActive) personaMessage = "已选人格风格，将应用于选中的模型。";
+    checks.push({ id: "persona", status: needsPrompt ? "warn" : "ok", title: "人格设置", message: personaMessage });
+    const limit = Number.isFinite(Number(config.dailyTokenLimit)) ? Math.max(0, Number(config.dailyTokenLimit)) : 0;
+    if (limit > 0) {
+      const today = dayKey();
+      const used = readTimings().filter((row) => { const at = rowTime(row); return at > 0 && dayKey(at) === today; })
+        .reduce((sum, row) => sum + tokenTotal(row), 0);
+      if (used >= limit) {
+        checks.push({
+          id: "budget", status: config.budgetEnforce === true ? "error" : "warn", title: "每日预算",
+          message: `今日已用 ${used}/${limit} tokens，已达上限${config.budgetEnforce === true ? "，新请求将被拦截。" : "（仅告警）。"}`,
+        });
+        suggestions.push("调高每日 Token 上限或关闭预算拦截。");
+      } else {
+        checks.push({ id: "budget", status: "ok", title: "每日预算", message: `今日已用 ${used}/${limit} tokens（${Math.round((used / limit) * 100)}%）。` });
+      }
+    } else {
+      checks.push({ id: "budget", status: "info", title: "每日预算", message: "未设置每日 Token 上限。" });
+    }
+    const copies = [];
+    try {
+      const localRoot = join(process.env.HOME || "", ".local/share/magpie-armor-plugin");
+      for (const name of readdirSync(localRoot)) {
+        try {
+          const pkg = JSON.parse(readFileSync(join(localRoot, name, "package.json"), "utf8"));
+          if (pkg && (pkg.name === PACKAGE_NAME || pkg.name === "@maimaimai/opencode-armor-auth")) copies.push(name);
+        } catch {}
+      }
+    } catch {}
+    if (copies.length > 1) {
+      checks.push({ id: "instances", status: "warn", title: "本地副本", message: `发现 ${copies.length} 个本地安装目录：${copies.join("、")}。` });
+      suggestions.push("在 Magpie 插件列表里删除不再使用的本地目录，避免加载旧版本。");
+    } else {
+      checks.push({ id: "instances", status: "ok", title: "本地副本", message: copies.length ? `仅发现一个本地副本：${copies[0]}。` : "未发现多余的本地测试副本。" });
+    }
+    const proxy = process.env.HTTPS_PROXY || process.env.HTTP_PROXY || process.env.ALL_PROXY || "";
+    checks.push({
+      id: "network_proxy", status: "info", title: "系统代理",
+      message: proxy ? `已读取到代理环境变量：${redactSecrets(proxy)}` : "当前进程未设置 HTTP_PROXY/HTTPS_PROXY，按直连处理。",
+    });
+    const summary = { ok: 0, warn: 0, error: 0 };
+    for (const check of checks) if (Object.hasOwn(summary, check.status)) summary[check.status] += 1;
+    return { ok: summary.error === 0, generatedAt: new Date().toISOString(), version: PACKAGE_VERSION, summary, checks, suggestions };
+  };
+  try { pruneByRetention(readConfig().logRetentionDays); } catch {}
+
+  const BOOT_ID = randomUUID();
+  const current = http.createServer(async (req, res) => {
+    const { pathname, searchParams } = new URL(req.url, "http://127.0.0.1");
+    const view = searchParams.get("view");
+    // 预检不带页面令牌：只对接口路径放行 sandbox 的 null 来源，预检响应本身不含数据。
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, corsHeaders(req, pathname.startsWith("/armor/")));
+      res.end();
+      return;
+    }
+    // 没有令牌的 null 来源请求一律拒绝（也不回 CORS 头）：页面 HTML 同样受保护，
+    // 别的网页的沙箱 iframe 读不到令牌。
+    if (String(req.headers.origin || "") === "null" && req.headers[TOKEN_HEADER] !== pageToken) {
+      res.writeHead(403, { "content-type": "application/json", "cache-control": "no-store" });
+      res.end('{"error":"forbidden"}');
+      return;
+    }
+    if (req.method === "GET" && pathname === "/") {
+      res.writeHead(200, {
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "no-store",
+        "content-security-policy": "default-src 'self'; connect-src 'self' http://127.0.0.1:" + port + "; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'",
+        ...corsHeaders(req),
+      });
+      res.end(UI_HTML_TOKENIZED);
+      return;
+    }
+    if (req.method === "GET" && pathname === "/armor/health") {
+      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", "x-armor-boot": BOOT_ID, ...corsHeaders(req) });
+      res.end(JSON.stringify(buildHealth()));
+      return;
+    }
+    if (req.method === "POST" && (pathname === "/armor/rela/open" || pathname === "/armor/rela/qq-group")) {
+      const origin = String(req.headers.origin || "");
+      if (req.headers[TOKEN_HEADER] !== pageToken || (origin && origin !== "null" && !LOOPBACK_ORIGIN.test(origin))) {
+        res.writeHead(403, { "content-type": "application/json", "cache-control": "no-store" });
+        res.end('{"error":"forbidden"}');
+        return;
+      }
+      const isQQGroup = pathname === "/armor/rela/qq-group";
+      try {
+        await (isQQGroup ? openRelaQQGroup() : openRelaHomepage());
+        res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", ...corsHeaders(req) });
+        res.end('{"ok":true}');
+      } catch {
+        res.writeHead(502, { "content-type": "application/json", "cache-control": "no-store", ...corsHeaders(req) });
+        res.end(JSON.stringify({ error: "浏览器启动失败，请手动打开 " + (isQQGroup ? RELA_QQ_GROUP : RELA_HOMEPAGE) }));
+      }
+      return;
+    }
+    if (req.method === "GET" && pathname === "/armor/config/export") {
+      const info = readConfigInfo();
+      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", "x-armor-boot": BOOT_ID, ...corsHeaders(req) });
+      res.end(JSON.stringify({ version: 1, exportedAt: new Date().toISOString(), config: publicConfigOf(info.config) }));
+      return;
+    }
+    if (req.method === "GET" && pathname === "/armor/state" && view === "perf") {
+      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", "x-armor-boot": BOOT_ID, ...corsHeaders(req) });
+      res.end(JSON.stringify(buildPerf(searchParams.get("window") || "24h")));
+      return;
+    }
+    if (req.method === "GET" && pathname === "/armor/state" && view === "data") {
+      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", "x-armor-boot": BOOT_ID, ...corsHeaders(req) });
+      res.end(JSON.stringify(dataStats(readConfig())));
+      return;
+    }
+    if (req.method === "GET" && (pathname === "/armor/state" || pathname === "/armor/models")) {
+      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", "x-armor-boot": BOOT_ID, ...corsHeaders(req) });
+      res.end(JSON.stringify(await payload(view, searchParams.get("refresh") === "1")));
+      return;
+    }
+    if (req.method === "POST" && pathname === "/armor/log/clear") {
+      let ok = true;
+      try {
+        mkdirSync(home, { recursive: true });
+        writeFileSync(logFile, "", { mode: 0o600 });
+        chmodSync(logFile, 0o600);
+        writeFileSync(cacheFile, "{}", { mode: 0o600 });
+        chmodSync(cacheFile, 0o600);
+      } catch { ok = false; }
+      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", ...corsHeaders(req) });
+      res.end(JSON.stringify({ ...(await payload(view)), ok }));
+      return;
+    }
+    if (req.method === "POST" && pathname === "/armor/reload") {
+      // 页面刷新由前端 location.reload() 完成；保留兼容响应，不再自动 off/on 插件宿主。
+      res.writeHead(202, { "content-type": "application/json", "cache-control": "no-store", "x-armor-boot": BOOT_ID, ...corsHeaders(req) });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (req.method === "POST" && (pathname === "/armor/config" || pathname === "/armor/toggle")) {
+      let raw = "";
+      for await (const chunk of req) raw += chunk;
+      try {
+        const patch = JSON.parse(raw || "{}");
+        const next = applyConfigPatch(readConfig(), patch);
+        // 原子写之前先校验：坏数据不落盘，readConfig 始终能读回上一个有效版本。
+        if (!writeJsonAtomic(configFile, next)) throw new Error("write failed");
+        if (Number(next.logRetentionDays) > 0) pruneByRetention(next.logRetentionDays);
+      } catch (error) {
+        // 落盘失败要如实告诉页面：否则界面会显示已保存，实际配置还是旧的。
+        res.writeHead(400, { "content-type": "application/json", "cache-control": "no-store", ...corsHeaders(req) });
+        res.end(JSON.stringify({ error: String(error?.message || "invalid config") }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", ...corsHeaders(req) });
+      res.end(JSON.stringify(await payload(view || "config", false)));
+      return;
+    }
+    if (req.method === "POST" && pathname === "/armor/config/import") {
+      let raw = "";
+      for await (const chunk of req) raw += chunk;
+      try {
+        const body = JSON.parse(raw || "{}");
+        const patch = body && typeof body === "object" && body.config && typeof body.config === "object" ? body.config : body;
+        const next = applyConfigPatch({ ...DEFAULTS }, patch);
+        if (!writeJsonAtomic(configFile, next)) throw new Error("write failed");
+        if (Number(next.logRetentionDays) > 0) pruneByRetention(next.logRetentionDays);
+        res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", ...corsHeaders(req) });
+        res.end(JSON.stringify(await payload("config", false)));
+      } catch (error) {
+        res.writeHead(400, { "content-type": "application/json", "cache-control": "no-store", ...corsHeaders(req) });
+        res.end(JSON.stringify({ error: String(error?.message || "invalid config") }));
+      }
+      return;
+    }
+    if (req.method === "POST" && pathname === "/armor/data/prune") {
+      let raw = "";
+      for await (const chunk of req) raw += chunk;
+      const removed = pruneByRetention(readConfig().logRetentionDays);
+      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", ...corsHeaders(req) });
+      res.end(JSON.stringify({ ok: true, removed }));
+      return;
+    }
+    if (req.method === "POST" && pathname === "/armor/data/metrics/clear") {
+      let raw = "";
+      for await (const chunk of req) raw += chunk;
+      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", ...corsHeaders(req) });
+      res.end(JSON.stringify({ ok: clearMetrics() }));
+      return;
+    }
+    res.writeHead(404, { "content-type": "application/json", ...corsHeaders(req) });
+    res.end('{"error":"not found"}');
+  });
+  server = current;
+  activeSpec = serviceSpec;
+  activeHome = home;
+  current.on("close", () => {
+    if (server === current) { server = null; activeSpec = ""; activeHome = ""; }
+  });
+  // 升级插件时新旧宿主会短暂同时占着端口。旧宿主退出后要自己接上：
+  // 否则页面会一直连不上，而 EADDRINUSE 原本是静默的，只能靠手动开关插件恢复。
+  let bindAttempts = 0;
+  // 回调只注册一次：每次重试都带回调会在同一个 Server 上越挂越多，超过 10 个就触发泄漏警告。
+  current.once("listening", () => {
+    try { console.error(`[armor] page service on http://127.0.0.1:${port}`); } catch {}
+  });
+  let startTimer = null;
+  const listen = () => {
+    if (startTimer) { clearTimeout(startTimer); startTimer = null; }
+    if (server === current && !current.listening) {
+      try { current.listen(port, "127.0.0.1"); } catch {}
+    }
+  };
+  current.on("error", (error) => {
+    if (error && error.code === "EADDRINUSE" && bindAttempts < 90) {
+      bindAttempts++;
+      const delay = bindAttempts < 20 ? 300 : 1000;
+      const retry = setTimeout(() => {
+        if (server === current && !current.listening) { try { current.listen(port, "127.0.0.1"); } catch {} }
+      }, delay);
+      retry.unref?.();
+      return;
+    }
+    if (error) {
+      try { console.error("[armor] service:", error.message); } catch {}
+    }
+  });
+  if (previous && previous !== current) {
+    if (previous.listening) {
+      // 换目录（同端口）时等旧监听关闭再绑定；close 回调可能被残留连接拖慢，120ms 后兜底直接绑。
+      let kicked = false;
+      const kick = () => { if (kicked) return; kicked = true; listen(); };
+      try { previous.close(kick); } catch { kick(); }
+      try { previous.closeIdleConnections?.(); } catch {}
+      startTimer = setTimeout(kick, 120);
+      startTimer.unref?.();
+    } else {
+      try { previous.close(() => {}); } catch {}
+      listen();
+    }
+  } else {
+    listen();
+  }
+  // 页面服务不应该把进程「钉」在事件循环上：插件宿主和测试进程都有自己的生命周期。
+  // 不 unref 的话，端口空闲的环境（CI、干净的机器）里只要 import 插件，进程就永远不退出。
+  current.unref?.();
+  return current;
+}
