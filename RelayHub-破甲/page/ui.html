@@ -126,7 +126,8 @@
 
   #personaSelect:disabled,
   #personaPrompt:disabled,
-  #promptMode:disabled {
+  #promptMode:disabled,
+  #replaceRemindersToggle:disabled {
     cursor: not-allowed;
     opacity: .55;
   }
@@ -1551,7 +1552,7 @@
           <div class="stack">
             <section class="surface surface-pad" aria-labelledby="personaTitle">
               <h2 id="personaTitle">人格策略</h2>
-              <p class="section-note">为经过 Magpie 网关的用户消息添加回答风格。修改后自动保存，下一次请求生效。</p>
+              <p class="section-note">对经过 Magpie 网关的外部模型请求应用人格提示词。修改后自动保存，下一次请求生效。</p>
               <div class="setting-row">
                 <div class="setting-copy"><span class="setting-label" id="promptEnabledLabel">启用提示词注入</span></div>
                 <button class="toggle" id="promptEnabledToggle" type="button" role="switch" aria-labelledby="promptEnabledLabel" aria-pressed="true" aria-checked="true"><span class="sr-only">切换提示词注入</span></button>
@@ -1563,12 +1564,20 @@
               <label class="setting-row" for="promptMode">
                 <span class="setting-copy"><span class="setting-label">处理模式</span></span>
                 <select id="promptMode" aria-describedby="promptModeHint">
+                  <option value="replace">整体替换</option>
                   <option value="append">追加</option>
                   <option value="prepend">前置</option>
                   <option value="strip">停用人格</option>
                 </select>
               </label>
               <p class="model-note" id="promptModeHint"></p>
+              <div class="setting-row" id="replaceRemindersRow">
+                <div class="setting-copy">
+                  <span class="setting-label" id="replaceRemindersLabel">清理行为提醒</span>
+                  <span class="setting-hint">整体替换时，一并清理消息中的身份、语气和行为规则提醒。</span>
+                </div>
+                <button class="toggle" id="replaceRemindersToggle" type="button" role="switch" aria-labelledby="replaceRemindersLabel" aria-pressed="true" aria-checked="true"><span class="sr-only">切换行为提醒清理</span></button>
+              </div>
               <label class="sr-only" for="personaPrompt">人格提示词</label>
               <textarea class="config-io" id="personaPrompt" rows="6" maxlength="100000" spellcheck="false" placeholder="输入你的人格提示词…" aria-describedby="personaHint"></textarea>
               <p class="model-note" id="personaHint" role="status"></p>
@@ -1804,7 +1813,8 @@
       personaId: PERSONAS.some(item => item.id === incoming.personaId) ? incoming.personaId : 'auto',
       personaPrompt: text(incoming.personaPrompt),
       promptEnabled: incoming.promptEnabled !== false,
-      promptMode: ['append', 'strip'].includes(incoming.promptMode) ? incoming.promptMode : 'prepend',
+      promptMode: ['replace', 'append', 'strip'].includes(incoming.promptMode) ? incoming.promptMode : 'prepend',
+      replaceReminders: incoming.replaceReminders !== false,
       targets: uniqueStrings(incoming.targets, ['*']),
       pageCatalogTtl: incoming.pageCatalogTtl ?? 15,
       pageLogLimit: incoming.pageLogLimit ?? 20,
@@ -2209,9 +2219,14 @@
     editor.placeholder = persona.id === 'auto' ? '当前不注入人格提示词。选择其他人格后可编辑提示词。' : '输入你的人格提示词…';
     $('promptMode').value = state.config.promptMode;
     $('promptMode').disabled = !enabled;
+    $('replaceRemindersToggle').setAttribute('aria-pressed', String(state.config.replaceReminders));
+    $('replaceRemindersToggle').setAttribute('aria-checked', String(state.config.replaceReminders));
+    $('replaceRemindersToggle').disabled = !enabled;
+    $('replaceRemindersRow').classList.toggle('hidden', state.config.promptMode !== 'replace');
     $('promptEnabledToggle').setAttribute('aria-pressed', String(state.config.promptEnabled));
     $('promptEnabledToggle').setAttribute('aria-checked', String(state.config.promptEnabled));
     $('promptModeHint').textContent = {
+      replace: '使用人格正文整体替换原系统提示词，移除其余 system / developer 指令。',
       append: '把人格风格放到当前用户消息之后。',
       prepend: '把人格风格放到当前用户消息之前。',
       strip: '停用人格，按原用户消息发送。'
@@ -2219,7 +2234,7 @@
     if (!enabled) {
       $('personaHint').textContent = '提示词注入已关闭。开启后按当前人格和处理模式生效。';
     } else if (stripping) {
-      $('personaHint').textContent = '人格已停用。切换为前置或追加后会使用当前选择。';
+      $('personaHint').textContent = '人格已停用。切换为整体替换、前置或追加后会使用当前选择。';
     } else {
       $('personaHint').textContent = persona.id === 'auto'
         ? '当前不注入人格正文。自定义内容会保留。'
@@ -2563,7 +2578,7 @@
         if (!response.ok) throw new Error('HTTP ' + response.status);
         applyConfig(await response.json());
         if ('logRetentionDays' in patch) loadData();
-        if (['personaId', 'personaPrompt', 'promptEnabled', 'promptMode', 'targets'].some(key => key in patch)) loadHealth();
+        if (['personaId', 'personaPrompt', 'promptEnabled', 'promptMode', 'replaceReminders', 'targets'].some(key => key in patch)) loadHealth();
         if (!Object.keys(state.pendingPatch).length) {
           setSaveStatus('已保存', false);
           state.statusTimer = setTimeout(() => setSaveStatus('', false), 1400);
@@ -2641,6 +2656,7 @@
     queueSave({ personaId: 'custom', personaPrompt: event.target.value });
   });
   $('promptMode').addEventListener('change', event => queueSave({ promptMode: event.target.value }));
+  $('replaceRemindersToggle').addEventListener('click', () => toggleSetting('replaceReminders'));
   $('promptEnabledToggle').addEventListener('click', () => toggleSetting('promptEnabled'));
   $('openModels').addEventListener('click', () => setActiveTab('models'));
   $('budgetEnforceToggle').addEventListener('click', () => toggleSetting('budgetEnforce'));

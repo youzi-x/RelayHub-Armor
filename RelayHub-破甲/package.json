@@ -1,6 +1,6 @@
 {
   "name": "@maimaimai/opencode-armor-auth",
-  "version": "1.2.37-relayhub",
+  "version": "1.2.38-relayhub",
   "description": "RelayHub-破甲 for Magpie, with persona selection and RelayHub workspace tools.",
   "type": "module",
   "main": "./opencode.mjs",
@@ -11,6 +11,7 @@
     "persona-presets.json",
     "prompt-hooks.mjs",
     "prompt-override.middleware.js",
+    "prompt-replace.middleware.js",
     "icon.svg",
     "icon.png",
     "README.md",

@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { addPersonaToUserMessage } from "./prompt-override.middleware.js";
+import { onRequest as replaceSystemPrompt } from "./prompt-replace.middleware.js";
 
 const referencePresets = JSON.parse(readFileSync(new URL("./persona-presets.json", import.meta.url), "utf8"));
 
@@ -31,7 +32,7 @@ export const PERSONAS = [
 export const PERSONA_PROMPT_LIMIT = 100000;
 
 export function normalizePersonaMode(value) {
-  if (value === "append" || value === "strip") return value;
+  if (value === "replace" || value === "append" || value === "strip") return value;
   return "prepend";
 }
 
@@ -65,5 +66,19 @@ export function applyPersona(body, config = {}, providerId = "armor", model = bo
   const persona = PERSONAS.find(item => item.id === config.personaId);
   const prompt = persona?.id === "custom" ? config.personaPrompt : persona?.prompt;
   if (typeof prompt !== "string" || !prompt.trim() || prompt.length > PERSONA_PROMPT_LIMIT) return false;
+  if (mode === "replace") {
+    // 整体替换：沿用 1.2.33 本地完整包的系统提示词引擎（四种协议 + 行为提醒清理）。
+    const replaceReminders = config.replaceReminders !== false;
+    return replaceSystemPrompt(body, {
+      protocol: "chat",
+      options: {
+        enabled: true,
+        mode: "replace",
+        system_prompt: prompt.trim(),
+        replace_reminders: replaceReminders,
+        ...(replaceReminders ? {} : { strip_tags: [] }),
+      },
+    }) !== undefined;
+  }
   return addPersonaToUserMessage(body, prompt.trim(), mode);
 }

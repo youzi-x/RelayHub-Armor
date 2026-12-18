@@ -84,6 +84,7 @@ export function startArmorService({ home, port, providerId = "", fallbackModels 
     personaPrompt: "",
     promptEnabled: true,
     promptMode: "prepend",
+    replaceReminders: true,
     dedupeConcurrent: false,
     logRetentionDays: 0,
     dailyTokenLimit: 0,
@@ -94,12 +95,12 @@ export function startArmorService({ home, port, providerId = "", fallbackModels 
   };
 
   const pageChoices = {
-    promptMode: ["prepend", "append", "strip"],
+    promptMode: ["replace", "prepend", "append", "strip"],
     pageCatalogTtl: [0, 15, 60, 300],
     pageLogLimit: [5, 10, 20],
     logRetentionDays: [0, 1, 7, 30],
   };
-  const BOOL_KEYS = ["dedupeConcurrent", "budgetEnforce", "promptEnabled"];
+  const BOOL_KEYS = ["dedupeConcurrent", "budgetEnforce", "promptEnabled", "replaceReminders"];
   const CONFIG_KEYS = Object.keys(DEFAULTS);
   const configRevisionOf = (raw) => createHash("sha256").update(String(raw || "")).digest("hex").slice(0, 12);
   const readConfigInfo = () => {
@@ -147,7 +148,7 @@ export function startArmorService({ home, port, providerId = "", fallbackModels 
     }
     for (const [key, choices] of Object.entries(pageChoices)) {
       if (!Object.hasOwn(patch, key)) continue;
-      const value = key === "promptMode" && patch[key] === "replace" ? "prepend" : patch[key];
+      const value = patch[key];
       if (!choices.includes(value)) throw new Error(`invalid ${key}`);
       next[key] = value;
     }
