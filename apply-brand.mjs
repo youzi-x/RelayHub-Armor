@@ -12,7 +12,7 @@ const backup = join(packageRoot, 'backup-' + hash(root).slice(0, 16));
 const delta = JSON.parse(await readFile(new URL('brand-delta.json', import.meta.url), 'utf8'));
 const modulePath = join(root, 'relayhub-brand.mjs');
 const moduleBytes = await readFile(new URL('relayhub-brand.mjs', import.meta.url));
-const files = ['service.mjs', 'page/ui.html', 'package.json', 'README.md'];
+const files = ['service.mjs', 'page/ui.html', 'package.json', 'README.md', 'opencode.mjs', 'opencode2.mjs'];
 const binaryFiles = delta.binaryFiles;
 
 function hash(bytes) {
