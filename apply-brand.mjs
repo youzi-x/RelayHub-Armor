@@ -12,7 +12,8 @@ const backup = join(packageRoot, 'backup-' + hash(root).slice(0, 16));
 const delta = JSON.parse(await readFile(new URL('brand-delta.json', import.meta.url), 'utf8'));
 const modulePath = join(root, 'relayhub-brand.mjs');
 const moduleBytes = await readFile(new URL('relayhub-brand.mjs', import.meta.url));
-const files = ['service.mjs', 'page/ui.html', 'package.json'];
+const files = ['service.mjs', 'page/ui.html', 'package.json', 'README.md'];
+const binaryFiles = delta.binaryFiles;
 
 function hash(bytes) {
   return createHash('sha256').update(bytes).digest('hex');
@@ -43,6 +44,23 @@ for (const name of files) {
     const next = lines.join('\n');
     assert.equal(hash(next), after, name + ' update verification failed');
     planned.push({ path, name, current, next: Buffer.from(current.includes('\r\n') ? next.replaceAll('\n', '\r\n') : next) });
+  }
+}
+
+for (const [name, hashes] of Object.entries(binaryFiles)) {
+  const path = await realpath(join(root, name));
+  assert.equal(relative(root, path).replaceAll('\\', '/'), name, 'Unexpected file location');
+  const current = await readFile(path);
+  assert.equal(hash(current), option ? hashes.after : hashes.before, name + ' differs from the expected version');
+  const saved = join(backup, name);
+  if (option) {
+    const original = await readFile(saved);
+    assert.equal(hash(original), hashes.before, name + ' backup differs');
+    planned.push({ path, name, current, next: original });
+  } else {
+    const next = await readFile(new URL('assets/' + name, import.meta.url));
+    assert.equal(hash(next), hashes.after, name + ' payload verification failed');
+    planned.push({ path, name, current, next });
   }
 }
 
