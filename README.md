@@ -27,7 +27,7 @@ magpie plugin add 'D:\RelayHub\RelayHub-破甲'
 
 ### 关于登录按钮
 
-Magpie 显示的「登录」用于录入上游 API Key。工作台页面可以直接打开。Provider 请求优先使用已录入的 API Key，随后依次读取插件选项 apiKey、环境变量 ARMOR_KEY，最后使用默认字符串 armor-local。默认服务地址为本机网关，实际请求所需的密钥取决于目标服务的认证配置。
+可以先不填写登录信息，工作台、人格设置和卡片链接可直接使用。模型请求默认走本机 Magpie 网关，插件预设密钥为 armor-local。实际调用需由网关接受该密钥。目标服务要求其他密钥时，在登录处填写有效 API Key。
 
 ## 更新
 
