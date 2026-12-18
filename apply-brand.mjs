@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
-import { dirname, join, relative, resolve } from 'node:path';
+import { mkdir, open, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const [target, option, extra] = process.argv.slice(2);
@@ -10,16 +10,44 @@ const root = await realpath(resolve(target));
 const packageRoot = fileURLToPath(new URL('.', import.meta.url));
 const backup = join(packageRoot, 'backup-' + hash(root).slice(0, 16));
 const delta = JSON.parse(await readFile(new URL('brand-delta.json', import.meta.url), 'utf8'));
-const modulePath = join(root, 'relayhub-brand.mjs');
-const moduleBytes = await readFile(new URL('relayhub-brand.mjs', import.meta.url));
-const files = ['service.mjs', 'page/ui.html', 'package.json', 'README.md', 'opencode.mjs', 'opencode2.mjs'];
+const files = delta.textFiles;
+assert.ok(Array.isArray(files) && files.includes('package.json'), 'Missing text file manifest');
+assert.ok(typeof delta.version === 'string' && delta.version.length, 'Missing version');
 const binaryFiles = delta.binaryFiles;
+assert.ok(binaryFiles['relayhub-brand.mjs'], 'Missing brand payload');
+const removedFiles = delta.removedFiles ?? {};
 
 function hash(bytes) {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
+async function readOptional(path) {
+  try { return await readFile(path); }
+  catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+async function checkedPath(name) {
+  assert.ok(typeof name === 'string' && name.length && !name.includes('\\') &&
+    name.split('/').every(part => part && part !== '.' && part !== '..' && !part.includes(':')), 'Invalid file name');
+  const path = join(root, name);
+  const parent = await realpath(dirname(path));
+  assert.equal(relative(root, join(parent, basename(path))).replaceAll('\\', '/'), name, 'Unexpected file location');
+  const actual = await realpath(path).catch(error => {
+    if (error.code === 'ENOENT') return path;
+    throw error;
+  });
+  assert.equal(relative(root, actual).replaceAll('\\', '/'), name, 'Unexpected file location');
+  return path;
+}
+
 async function replaceFile(path, bytes) {
+  if (bytes === null) {
+    await rm(path);
+    return;
+  }
   const temp = path + '.' + randomUUID() + '.tmp';
   await writeFile(temp, bytes, { flag: 'wx' });
   try { await rename(temp, path); }
@@ -28,8 +56,7 @@ async function replaceFile(path, bytes) {
 
 const planned = [];
 for (const name of files) {
-  const path = await realpath(join(root, name));
-  assert.equal(relative(root, path).replaceAll('\\', '/'), name, 'Unexpected file location');
+  const path = await checkedPath(name);
   const current = await readFile(path);
   const text = current.toString('utf8').replaceAll('\r\n', '\n');
   const { before, after, edits } = delta[name];
@@ -48,47 +75,69 @@ for (const name of files) {
 }
 
 for (const [name, hashes] of Object.entries(binaryFiles)) {
-  const path = await realpath(join(root, name));
-  assert.equal(relative(root, path).replaceAll('\\', '/'), name, 'Unexpected file location');
-  const current = await readFile(path);
-  assert.equal(hash(current), option ? hashes.after : hashes.before, name + ' differs from the expected version');
-  const saved = join(backup, name);
+  assert.ok(!files.includes(name), 'Duplicate file entry');
+  const path = await checkedPath(name);
+  const current = await readOptional(path);
+  const actualHash = current === null ? null : hash(current);
+  assert.equal(actualHash, option ? hashes.after : hashes.before, name + ' differs from the expected version');
+  const payload = hashes.payload;
+  assert.ok(payload === name || payload === 'assets/' + name, 'Unexpected payload location');
+  const bytes = await readFile(new URL(payload, import.meta.url));
+  assert.equal(hash(bytes), hashes.after, name + ' payload verification failed');
+  let next = bytes;
   if (option) {
-    const original = await readFile(saved);
-    assert.equal(hash(original), hashes.before, name + ' backup differs');
-    planned.push({ path, name, current, next: original });
+    next = hashes.before === null ? null : await readFile(join(backup, name));
+    assert.equal(next === null ? null : hash(next), hashes.before, name + ' backup differs');
+  }
+  planned.push({ path, name, current, next });
+}
+
+for (const [name, before] of Object.entries(removedFiles)) {
+  assert.ok(!files.includes(name) && !Object.hasOwn(binaryFiles, name), 'Duplicate retired file');
+  const path = await checkedPath(name);
+  const current = await readOptional(path);
+  if (option) {
+    assert.equal(current, null, name + ' already exists');
+    const saved = await readFile(join(backup, name));
+    assert.equal(hash(saved), before, name + ' backup differs');
+    planned.push({ path, name, current, next: saved });
   } else {
-    const next = await readFile(new URL('assets/' + name, import.meta.url));
-    assert.equal(hash(next), hashes.after, name + ' payload verification failed');
-    planned.push({ path, name, current, next });
+    assert.equal(current === null ? null : hash(current), before, name + ' differs from the expected version');
+    planned.push({ path, name, current, next: null });
   }
 }
 
-if (option) {
-  assert.deepEqual(await readFile(modulePath), moduleBytes, 'Brand module differs');
-} else {
-  for (const { name, current } of planned) {
-    const saved = join(backup, name);
-    await mkdir(dirname(saved), { recursive: true });
-    await writeFile(saved, current, { flag: 'wx' }).catch(async error => {
-      if (error.code !== 'EEXIST') throw error;
-      assert.deepEqual(await readFile(saved), current, name + ' backup differs');
-    });
-  }
-  await writeFile(modulePath, moduleBytes, { flag: 'wx' });
-}
-
-const applied = [];
+const lockPath = join(root, '.relayhub-update.lock');
+const lock = await open(lockPath, 'wx');
 try {
-  for (const entry of planned) {
-    await replaceFile(entry.path, entry.next);
-    applied.push(entry);
+  if (!option) {
+    for (const { name, current } of planned) {
+      if (current === null) continue;
+      const saved = join(backup, name);
+      await mkdir(dirname(saved), { recursive: true });
+      await writeFile(saved, current, { flag: 'wx' }).catch(async error => {
+        if (error.code !== 'EEXIST') throw error;
+        assert.deepEqual(await readFile(saved), current, name + ' backup differs');
+      });
+    }
   }
-  if (option) await rm(modulePath);
-} catch (error) {
-  for (const { path, current } of applied.reverse()) await replaceFile(path, current);
-  if (!option) await rm(modulePath, { force: true });
-  throw error;
+  for (const { path, name, current } of planned) {
+    assert.deepEqual(await readOptional(path), current, name + ' changed during verification');
+  }
+
+  const applied = [];
+  try {
+    for (const entry of planned) {
+      await replaceFile(entry.path, entry.next);
+      applied.push(entry);
+    }
+  } catch (error) {
+    for (const { path, current } of applied.reverse()) await replaceFile(path, current);
+    throw error;
+  }
+} finally {
+  await lock.close();
+  await rm(lockPath);
 }
-console.log(option ? 'Restored 0.3.32-rela.6' : 'Applied 1.2.32-relayhub brand update');
+console.log(option ? 'Restored ' + delta.baseVersion : 'Applied ' + delta.version + ' update');
 console.log('Backup: ' + backup);
