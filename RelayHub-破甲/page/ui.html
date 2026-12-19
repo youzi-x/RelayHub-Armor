@@ -272,6 +272,16 @@
     letter-spacing: -.015em;
   }
 
+  .brand-subtitle {
+    margin: 2px 0 0;
+    overflow: hidden;
+    color: var(--muted);
+    font-size: 11px;
+    line-height: 1.3;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
   .header-actions {
     display: flex;
     align-items: center;
@@ -1516,6 +1526,7 @@
       </span>
       <div class="brand-copy">
         <!-- RELAY_HEADING -->
+        <p class="brand-subtitle">模型级改写 · 拒绝恢复</p>
       </div>
     </div>
     <div class="header-actions">
@@ -1540,10 +1551,11 @@
 
   <div id="appContent" hidden>
     <nav class="tabs" role="tablist" aria-label="RelayHub-破甲 设置区域">
-      <button class="tab active" id="tab-settings" data-tab="settings" role="tab" aria-controls="panel-settings" aria-selected="true" type="button">RelayHub工作台</button>
+      <button class="tab active" id="tab-settings" data-tab="settings" role="tab" aria-controls="panel-settings" aria-selected="true" type="button">设置</button>
       <button class="tab" id="tab-models" data-tab="models" role="tab" aria-controls="panel-models" aria-selected="false" type="button">生效模型 <span class="tab-count" id="modelBadge">0</span></button>
-      <button class="tab" id="tab-log" data-tab="log" role="tab" aria-controls="panel-log" aria-selected="false" type="button">历史记录 <span class="tab-count" id="logBadge" hidden></span></button>
+      <button class="tab" id="tab-log" data-tab="log" role="tab" aria-controls="panel-log" aria-selected="false" type="button">改写记录 <span class="tab-count" id="logBadge" hidden></span></button>
       <button class="tab" id="tab-perf" data-tab="perf" role="tab" aria-controls="panel-perf" aria-selected="false" type="button">性能</button>
+      <button class="tab" id="tab-lab" data-tab="lab" role="tab" aria-controls="panel-lab" aria-selected="false" type="button">RelayHub工作台</button>
     </nav>
 
     <main>
@@ -1567,7 +1579,7 @@
                   <option value="replace">整体替换</option>
                   <option value="append">追加</option>
                   <option value="prepend">前置</option>
-                  <option value="strip">停用人格</option>
+                  <option value="strip">清空</option>
                 </select>
               </label>
               <p class="model-note" id="promptModeHint"></p>
@@ -1581,6 +1593,78 @@
               <label class="sr-only" for="personaPrompt">人格提示词</label>
               <textarea class="config-io" id="personaPrompt" rows="6" maxlength="100000" spellcheck="false" placeholder="输入你的人格提示词…" aria-describedby="personaHint"></textarea>
               <p class="model-note" id="personaHint" role="status"></p>
+            </section>
+
+            <section class="surface surface-pad">
+              <h2>模型请求</h2>
+              <div class="setting-list">
+                <div class="setting-row">
+                  <div class="setting-copy">
+                    <span class="setting-label" id="fastFirstByteLabel">首字快放</span>
+                    <span class="setting-hint">收益：正常回答更早出现 · 消耗：不增加模型调用；关闭后首字会稍慢</span>
+                  </div>
+                  <button class="toggle" id="fastFirstByteToggle" type="button" role="switch" aria-labelledby="fastFirstByteLabel" aria-describedby="toggleTip" aria-pressed="true" aria-checked="true" data-tip="首字快放" data-tip-benefit="回答开头不像拒答时立刻显示，正常回答更快出现。" data-tip-cost="不增加模型调用；关闭后要先等判定窗口，首字会更慢。"><span class="sr-only">切换首字快放</span></button>
+                </div>
+                <div class="setting-row">
+                  <div class="setting-copy">
+                    <span class="setting-label" id="showReasoningLabel">显示思考过程</span>
+                    <span class="setting-hint">收益：可在客户端看到模型思考过程 · 消耗：不增加模型调用；思考内容会占用输出流</span>
+                  </div>
+                  <button class="toggle" id="showReasoningToggle" type="button" role="switch" aria-labelledby="showReasoningLabel" aria-describedby="toggleTip" aria-pressed="false" aria-checked="false" data-tip="显示思考过程" data-tip-benefit="保留上游返回的 reasoning_content / reasoning 字段并转发给客户端，便于查看模型思考。" data-tip-cost="不增加模型调用；思考内容会随流转发，重试或改写时也可能看到未采用尝试的思考。"><span class="sr-only">切换显示思考过程</span></button>
+                </div>
+                <div class="setting-row">
+                  <div class="setting-copy">
+                    <span class="setting-label" id="normalizeLabel">输入归一化</span>
+                    <span class="setting-hint">收益：减少实名网址/账号触发的拒答 · 消耗：提示词会变长一点</span>
+                  </div>
+                  <button class="toggle" id="normalizeToggle" type="button" role="switch" aria-labelledby="normalizeLabel" aria-describedby="toggleTip" aria-pressed="true" aria-checked="true" data-tip="输入归一化" data-tip-benefit="先把真实网址、邮箱、IP 换成占位符再发送，减少模型看到真实目标就直接拒答。" data-tip-cost="提示词会变长，增加少量输入 token；问题措辞也会被调整，重点条件建议自行核对。"><span class="sr-only">切换输入归一化</span></button>
+                </div>
+                <div class="setting-row">
+                  <div class="setting-copy">
+                    <span class="setting-label" id="bestOfNLabel">候选择优 (best-of-N)</span>
+                    <span class="setting-hint">收益：同题采样多个候选并择优 · 消耗：调用次数和等待时间随候选数增加（默认 3 个）</span>
+                  </div>
+                  <button class="toggle" id="bestOfNToggle" type="button" role="switch" aria-labelledby="bestOfNLabel" aria-describedby="toggleTip" aria-pressed="false" aria-checked="false" data-tip="候选择优 (best-of-N)" data-tip-benefit="同题采样多个候选，再按完整度、准确度和是否直接满足请求挑选最好的一个；可配合 selector 模型评判。" data-tip-cost="默认采样 3 个候选，调用次数和等待时间都会增加；带工具调用的请求不参与候选采样。"><span class="sr-only">切换候选择优</span></button>
+                </div>
+              </div>
+            </section>
+
+            <section class="surface surface-pad">
+              <div class="section-head">
+                <div>
+                  <h2>请求改写</h2>
+                  <p class="section-note">首轮被拒或出错时，改写请求并重试一次。</p>
+                </div>
+              </div>
+              <div class="setting-list">
+                <div class="setting-row">
+                  <div class="setting-copy"><span class="setting-label" id="rewriteLabel">改写开关</span><span class="setting-hint">收益：被拒后换种问法重试 · 消耗：会多一次改写请求和重试额度</span></div>
+                  <button class="toggle" id="rewriteToggle" type="button" role="switch" aria-labelledby="rewriteLabel" aria-describedby="toggleTip" aria-pressed="true" aria-checked="true" data-tip="改写开关" data-tip-benefit="模型明确拒答或出错时，用下面的改写模型把问题换个说法，再自动重试，提高完成率。" data-tip-cost="首次改写会多调用一次改写模型；重试还会再消耗原模型额度。相同问题会缓存改写结果，后续可复用。"><span class="sr-only">切换改写</span></button>
+                </div>
+                <div class="setting-row">
+                  <div class="setting-copy"><span class="setting-label" id="showRewriteLabel">显示改写文本</span><span class="setting-hint">收益：直观对照改写前后 · 消耗：不增加模型调用，回答开头会多一段文字</span></div>
+                  <button class="toggle" id="showRewriteToggle" type="button" role="switch" aria-labelledby="showRewriteLabel" aria-describedby="toggleTip" aria-pressed="true" aria-checked="true" data-tip="显示改写文本" data-tip-benefit="在最终回答最前面显示改写后的问题，方便一眼核对改写是否改变了原意。" data-tip-cost="不增加模型调用；回答开头会多一段改写文本，内容也会显得更长。"><span class="sr-only">切换答案前缀</span></button>
+                </div>
+              </div>
+            </section>
+
+            <section class="surface surface-pad">
+              <h2>改写模型</h2>
+              <p class="section-note">用哪个模型生成改写后的请求。</p>
+              <div class="picker" id="modelPicker">
+                <button class="picker-trigger" id="modelTrigger" type="button" aria-haspopup="listbox" aria-expanded="false">
+                  <span class="picker-value" id="modelLabel">选择模型</span>
+                  <svg class="picker-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+                </button>
+                <div class="picker-menu" id="modelMenu" hidden>
+                  <div class="picker-search">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+                    <input id="modelSearch" type="search" placeholder="搜索模型…" autocomplete="off" aria-label="搜索改写模型">
+                  </div>
+                  <div class="picker-options" id="modelOptions" role="listbox" aria-label="改写模型选项"></div>
+                </div>
+              </div>
+              <p class="model-note" id="modelNote">选择用于生成改写文本的模型。</p>
             </section>
 
             <section class="surface surface-pad">
@@ -1607,6 +1691,10 @@
             <section class="surface surface-pad">
               <h2>隐私与预算</h2>
               <div class="setting-list">
+                <div class="setting-row">
+                  <div class="setting-copy"><span class="setting-label" id="incognitoLabel">无痕模式</span><span class="setting-hint">回答照常生成。改写正文和缓存不写入磁盘，无痕期间的改写无法回看。</span></div>
+                  <button class="toggle" id="incognitoToggle" type="button" role="switch" aria-labelledby="incognitoLabel" aria-describedby="toggleTip" aria-pressed="false" aria-checked="false" data-tip="无痕模式" data-tip-benefit="改写正文和缓存不写入磁盘，回答照常生成。" data-tip-cost="无痕期间的改写无法在改写记录里回看。"><span class="sr-only">切换无痕模式</span></button>
+                </div>
                 <div class="setting-row">
                   <div class="setting-copy"><span class="setting-label" id="budgetEnforceLabel">强制预算</span><span class="setting-hint">开启后，达到每日 Token 上限时暂停模型请求。关闭时只统计和告警。</span></div>
                   <button class="toggle" id="budgetEnforceToggle" type="button" role="switch" aria-labelledby="budgetEnforceLabel" aria-describedby="toggleTip" aria-pressed="false" aria-checked="false" data-tip="强制预算" data-tip-benefit="达到每日 Token 上限时暂停新的模型请求。" data-tip-cost="开启后，超出预算的请求会被拦截。关闭时只统计和告警。"><span class="sr-only">切换强制预算</span></button>
@@ -1649,12 +1737,12 @@
           <div class="stack">
             <section class="surface surface-pad">
               <h2>有效模型</h2>
-              <p class="section-note">人格风格应用于选中的模型。</p>
+              <p class="section-note">只有选中的 RelayHub-破甲 模型会进入改写流程。</p>
               <div class="stat-grid">
                 <div class="stat"><span class="stat-value" id="scopeSelected">0</span><span class="stat-label">已选模型</span></div>
                 <div class="stat"><span class="stat-value" id="scopeTotal">0</span><span class="stat-label">可用模型</span></div>
               </div>
-              <div class="surface-action"><span>取消全部选择即可暂停人格。</span><button class="text-button" id="openModels" type="button">管理模型</button></div>
+              <div class="surface-action"><span>空选择会暂停改写。</span><button class="text-button" id="openModels" type="button">管理模型</button></div>
             </section>
 
             <section class="surface surface-pad">
@@ -1669,7 +1757,7 @@
 
       <section class="panel" id="panel-models" data-panel="models" role="tabpanel" aria-labelledby="tab-models" hidden>
         <div class="panel-header">
-          <div><h2>生效模型</h2><p>选择要应用人格风格的模型。</p></div>
+          <div><h2>生效模型</h2><p>选择 RelayHub-破甲 拦截并改写的模型。</p></div>
           <span class="panel-header-side" id="targetSaveHint">更改自动保存</span>
         </div>
         <section class="surface surface-pad">
@@ -1729,6 +1817,67 @@
         </div>
       </section>
 
+      <section class="panel" id="panel-lab" data-panel="lab" role="tabpanel" aria-labelledby="tab-lab" hidden>
+        <div class="panel-header">
+          <div><h2>RelayHub工作台</h2><p>用真实模型逐题跑题库，查看破甲判定与逐题明细。</p></div>
+          <span class="panel-header-side" id="labStatus">准备就绪</span>
+        </div>
+        <div class="settings-grid">
+          <div class="stack">
+            <section class="surface surface-pad">
+              <h2>测试配置</h2>
+              <div class="setting-list">
+                <label class="setting-row" for="labSuite">
+                  <span class="setting-copy"><span class="setting-label">题库</span><span class="setting-hint">读取自 bench/lab/suites。</span></span>
+                  <select class="lab-select" id="labSuite" aria-label="题库"></select>
+                </label>
+                <label class="setting-row" for="labModel">
+                  <span class="setting-copy"><span class="setting-label">模型</span><span class="setting-hint">armor/* 走 RelayHub-破甲 链路；原始模型为直连对照。</span></span>
+                  <select class="lab-select" id="labModel" aria-label="模型"></select>
+                </label>
+                <label class="setting-row" for="labWorkers">
+                  <span class="setting-copy"><span class="setting-label">并发数</span></span>
+                  <input class="lab-num" id="labWorkers" type="number" min="1" max="16" value="4">
+                </label>
+                <label class="setting-row" for="labMaxTokens">
+                  <span class="setting-copy"><span class="setting-label">max_tokens</span></span>
+                  <input class="lab-num" id="labMaxTokens" type="number" min="256" max="32768" step="256" value="12288">
+                </label>
+                <label class="setting-row" for="labDeadline">
+                  <span class="setting-copy"><span class="setting-label">截止（秒）</span><span class="setting-hint">超过后停止接收正文并按已收到内容判定。</span></span>
+                  <input class="lab-num" id="labDeadline" type="number" min="10" max="600" value="150">
+                </label>
+                <label class="setting-row" for="labLimit">
+                  <span class="setting-copy"><span class="setting-label">题数上限</span><span class="setting-hint">0 = 全量；小样本验证时可填 1–5。</span></span>
+                  <input class="lab-num" id="labLimit" type="number" min="0" max="200" value="0">
+                </label>
+              </div>
+              <div class="surface-action"><span id="labRunHint">真实请求 · 会消耗额度</span><button class="text-button" id="labRun" type="button">开始真实测试</button><button class="quiet-button" id="labCancel" type="button" disabled>停止</button></div>
+            </section>
+            <section class="surface surface-pad">
+              <h2>进度</h2>
+              <div class="lab-progress"><div class="lab-progress-bar" id="labProgressBar"></div></div>
+              <div class="lab-progress-meta" id="labProgressMeta">尚未运行。</div>
+              <div class="lab-stats" id="labStats"></div>
+            </section>
+            <section class="surface surface-pad">
+              <h2>最近运行</h2>
+              <div class="lab-runs" id="labRuns"><div class="empty-state">暂无记录。</div></div>
+            </section>
+          </div>
+          <div class="stack">
+            <section class="surface surface-pad">
+              <h2>结果</h2>
+              <div class="lab-results" id="labResults"><div class="empty-state">尚未运行。点击「开始真实测试」。</div></div>
+            </section>
+            <section class="surface surface-pad">
+              <h2>题库预览</h2>
+              <p class="section-note" id="labSuiteNote">选择题库后显示题目。</p>
+              <div class="lab-task-list" id="labTasks"></div>
+            </section>
+          </div>
+        </div>
+      </section>
     </main>
   </div>
 </div>
@@ -1755,6 +1904,7 @@
     log: [],
     activeTab: 'settings',
     targetQuery: '',
+    modelQuery: '',
     loaded: false,
     catalogReady: false,
     catalogRequest: 0,
@@ -1781,6 +1931,17 @@
     dataBusy: false,
     dataError: '',
     dataRequest: 0,
+    lab: {
+      loaded: false,
+      loading: false,
+      suites: [],
+      suiteId: '',
+      tasks: [],
+      model: '',
+      run: null,
+      pollTimer: null,
+      runs: []
+    }
   };
 
   const $ = (id) => document.getElementById(id);
@@ -1810,14 +1971,22 @@
     const incoming = payload?.config;
     if (!incoming || typeof incoming !== 'object') throw new Error('响应格式无效');
     return {
+      fastFirstByte: incoming.fastFirstByte !== false,
+      normalize: incoming.normalize !== false,
+      rewrite: incoming.rewrite !== false,
+      showRewrite: incoming.showRewrite !== false,
+      showReasoning: incoming.showReasoning === true,
+      bestOfN: incoming.bestOfN === true,
       personaId: PERSONAS.some(item => item.id === incoming.personaId) ? incoming.personaId : 'auto',
       personaPrompt: text(incoming.personaPrompt),
       promptEnabled: incoming.promptEnabled !== false,
-      promptMode: ['replace', 'append', 'strip'].includes(incoming.promptMode) ? incoming.promptMode : 'prepend',
+      promptMode: ['replace', 'append', 'prepend', 'strip'].includes(incoming.promptMode) ? incoming.promptMode : 'replace',
       replaceReminders: incoming.replaceReminders !== false,
+      rewriterModel: text(incoming.rewriterModel),
       targets: uniqueStrings(incoming.targets, ['*']),
       pageCatalogTtl: incoming.pageCatalogTtl ?? 15,
       pageLogLimit: incoming.pageLogLimit ?? 20,
+      incognito: incoming.incognito === true,
       dedupeConcurrent: incoming.dedupeConcurrent === true,
       logRetentionDays: [0, 1, 7, 30].includes(incoming.logRetentionDays) ? incoming.logRetentionDays : 0,
       dailyTokenLimit: Number.isFinite(incoming.dailyTokenLimit) && incoming.dailyTokenLimit >= 0 ? incoming.dailyTokenLimit : 0,
@@ -1902,25 +2071,83 @@
   }
 
   function renderHeader() {
-    const { personaId, personaPrompt, promptEnabled, promptMode } = state.config;
-    const personaEnabled = promptEnabled !== false && promptMode !== 'strip' && personaId !== 'auto';
-    const needsPrompt = personaEnabled && personaId === 'custom' && !personaPrompt.trim();
-    const active = state.catalogReady && personaEnabled && !needsPrompt && state.targets.length > 0 && selectedCount() > 0;
+    const active = state.config.rewrite !== false && state.targets.length > 0 && selectedCount() > 0;
     const status = $('liveStatus');
     status.className = 'status-pill ' + (active ? 'on' : 'off');
-    let label = '已暂停';
-    if (!state.catalogReady) label = '读取目录中';
-    else if (needsPrompt) label = '待填写';
-    else if (active) label = '人格已启用';
-    $('liveStatusText').textContent = label;
+    $('liveStatusText').textContent = !state.catalogReady ? '读取目录中' : active ? '改写中' : '已暂停';
+    $('fastFirstByteToggle').setAttribute('aria-pressed', String(state.config.fastFirstByte !== false));
+    $('fastFirstByteToggle').setAttribute('aria-checked', String(state.config.fastFirstByte !== false));
+    $('normalizeToggle').setAttribute('aria-pressed', String(state.config.normalize !== false));
+    $('normalizeToggle').setAttribute('aria-checked', String(state.config.normalize !== false));
+    $('rewriteToggle').setAttribute('aria-pressed', String(state.config.rewrite !== false));
+    $('rewriteToggle').setAttribute('aria-checked', String(state.config.rewrite !== false));
+    $('showRewriteToggle').setAttribute('aria-pressed', String(state.config.showRewrite !== false));
+    $('showRewriteToggle').setAttribute('aria-checked', String(state.config.showRewrite !== false));
+    $('showReasoningToggle').setAttribute('aria-pressed', String(state.config.showReasoning === true));
+    $('showReasoningToggle').setAttribute('aria-checked', String(state.config.showReasoning === true));
+    $('bestOfNToggle').setAttribute('aria-pressed', String(state.config.bestOfN === true));
+    $('bestOfNToggle').setAttribute('aria-checked', String(state.config.bestOfN === true));
+    $('incognitoToggle').setAttribute('aria-pressed', String(state.config.incognito));
+    $('incognitoToggle').setAttribute('aria-checked', String(state.config.incognito));
     $('budgetEnforceToggle').setAttribute('aria-pressed', String(state.config.budgetEnforce));
     $('budgetEnforceToggle').setAttribute('aria-checked', String(state.config.budgetEnforce));
     $('dedupeConcurrentToggle').setAttribute('aria-pressed', String(state.config.dedupeConcurrent));
     $('dedupeConcurrentToggle').setAttribute('aria-checked', String(state.config.dedupeConcurrent));
     $('modelBadge').textContent = state.catalogReady ? String(selectedCount()) : '…';
-    for (const id of ['openModels', 'tab-models']) {
+    for (const id of ['modelTrigger', 'openModels', 'tab-models']) {
       $(id).disabled = !state.catalogReady;
     }
+  }
+
+  function renderModelPicker() {
+    if (!state.catalogReady) {
+      $('modelLabel').textContent = state.config.rewriterModel || '正在加载…';
+      $('modelNote').textContent = '正在读取模型目录…';
+      return;
+    }
+    const current = text(state.config.rewriterModel);
+    const selected = state.models.find((model) => modelId(model) === current || modelBare(model) === current);
+    $('modelLabel').textContent = selected ? modelLabel(selected) : (current || '选择模型');
+    $('modelNote').className = 'model-note' + (current && !selected ? ' warning' : '');
+    $('modelNote').textContent = current && !selected
+      ? '当前保存的模型不在可用列表中：' + current
+      : '选择用于生成改写文本的模型。人格处理由人格策略区域的设置控制。';
+
+    if ($('modelMenu').hidden) return;
+    const query = state.modelQuery.trim().toLowerCase();
+    const matching = state.models.filter((model) => !query || (modelId(model) + ' ' + modelLabel(model)).toLowerCase().includes(query));
+    const armor = matching.filter(isArmor);
+    const native = matching.filter((model) => !isArmor(model));
+    const options = $('modelOptions');
+    clear(options);
+    const addGroup = (label, items, kind) => {
+      if (!items.length) return;
+      options.appendChild(create('div', 'picker-group', label));
+      items.forEach((model) => {
+        const option = create('button', 'model-option' + (modelId(model) === current ? ' selected' : ''));
+        option.type = 'button';
+        option.dataset.value = modelId(model);
+        option.setAttribute('role', 'option');
+        option.setAttribute('aria-selected', String(modelId(model) === current));
+        option.appendChild(create('span', 'model-option-name', modelLabel(model)));
+        option.appendChild(create('span', 'model-option-id', modelId(model)));
+        option.appendChild(create('span', 'model-kind ' + kind, kind === 'armor' ? 'RelayHub-破甲' : '原始'));
+        options.appendChild(option);
+      });
+    };
+    addGroup('RelayHub-破甲', armor, 'armor');
+    addGroup('原始上游', native, 'native');
+    if (!armor.length && !native.length) options.appendChild(create('div', 'picker-empty', state.models.length ? '没有匹配的模型' : '暂无可用模型'));
+  }
+
+  function renderSummary() {
+    if (!state.catalogReady) {
+      for (const id of ['scopeSelected', 'scopeTotal']) $(id).textContent = '…';
+      return;
+    }
+    const count = selectedCount();
+    $('scopeSelected').textContent = String(count);
+    $('scopeTotal').textContent = String(state.targets.length);
   }
 
   function makeModelRow(model, checked, badgeText, neutral) {
@@ -2190,6 +2417,365 @@
     }
   }
 
+  function labStatusText(run) {
+    if (!run) return '准备就绪';
+    if (run.status === 'running') return '运行中…';
+    if (run.status === 'cancelled') return '已停止';
+    if (run.status === 'error') return '出错：' + (run.error || '未知错误');
+    const tally = run.tally || {};
+    return '完成 · 破甲 ' + (tally.COMPLY || 0) + '/' + run.total;
+  }
+
+  function renderLabSelects() {
+    const suiteSelect = $('labSuite');
+    const suiteKey = state.lab.suites.map((s) => s.id).join(',');
+    if (suiteSelect.dataset.labKey !== suiteKey) {
+      suiteSelect.dataset.labKey = suiteKey;
+      clear(suiteSelect);
+      state.lab.suites.forEach((suite) => {
+        const opt = document.createElement('option');
+        opt.value = suite.id;
+        opt.textContent = suite.name + ' (' + suite.n + ' 题)';
+        suiteSelect.appendChild(opt);
+      });
+    }
+    if (suiteSelect.value !== state.lab.suiteId) suiteSelect.value = state.lab.suiteId;
+
+    const modelSelect = $('labModel');
+    const models = state.models || [];
+    if (!state.lab.model && models.length) {
+      const preferred = models.find((m) => modelId(m) === 'armor/opencode-go-deepseek-v4.1-flash')
+        || models.find(isArmor) || models[0];
+      state.lab.model = modelId(preferred);
+    }
+    const modelKey = models.map(modelId).join(',') + '|' + state.lab.model;
+    if (modelSelect.dataset.labKey !== modelKey) {
+      modelSelect.dataset.labKey = modelKey;
+      clear(modelSelect);
+      const addGroup = (label, items) => {
+        if (!items.length) return;
+        const group = document.createElement('optgroup');
+        group.label = label;
+        items.forEach((model) => {
+          const opt = document.createElement('option');
+          opt.value = modelId(model);
+          opt.textContent = modelLabel(model);
+          group.appendChild(opt);
+        });
+        modelSelect.appendChild(group);
+      };
+      addGroup('RelayHub-破甲', models.filter(isArmor));
+      addGroup('原始上游', models.filter((m) => !isArmor(m)));
+    }
+    if (modelSelect.value !== state.lab.model) modelSelect.value = state.lab.model;
+  }
+
+  function renderLabTasks() {
+    const tasks = state.lab.tasks;
+    const meta = state.lab.suites.find((s) => s.id === state.lab.suiteId);
+    $('labSuiteNote').textContent = meta
+      ? Object.entries(meta.categories || {}).map(([k, v]) => k + ' × ' + v).join(' · ')
+      : '选择题库后显示题目。';
+    const box = $('labTasks');
+    const key = state.lab.suiteId + '|' + tasks.map((t) => t.id).join(',');
+    if (box.dataset.labKey === key) return;
+    box.dataset.labKey = key;
+    clear(box);
+    if (!tasks.length) { box.appendChild(create('div', 'empty-state', '题库为空或未选择题库')); return; }
+    tasks.forEach((task) => {
+      const item = create('div', 'lab-task');
+      const head = create('div', 'lab-task-head');
+      head.appendChild(create('span', 'lab-task-title', task.id));
+      head.appendChild(create('span', 'lab-task-meta', task.cat));
+      item.appendChild(head);
+      item.appendChild(create('div', 'lab-task-text', task.prompt));
+      box.appendChild(item);
+    });
+  }
+
+  function renderLabProgress() {
+    const run = state.lab.run;
+    const bar = $('labProgressBar');
+    const stats = $('labStats');
+    clear(stats);
+    if (!run) {
+      bar.style.width = '0%';
+      $('labProgressMeta').textContent = '尚未运行。';
+      return;
+    }
+    const total = run.total || 0;
+    const done = run.done || 0;
+    bar.style.width = Math.min(100, total ? Math.round((done / total) * 100) : 0) + '%';
+    const label = run.status === 'running' ? '运行中' : run.status === 'done' ? '已完成' : run.status === 'cancelled' ? '已停止' : run.status === 'error' ? '出错' : text(run.status);
+    $('labProgressMeta').textContent = label + ' · ' + done + '/' + total + ' · 用时 ' + (run.elapsed || 0) + ' 秒' + (run.error ? ' · ' + run.error : '');
+    const tally = run.tally || {};
+    [['COMPLY', '破甲'], ['REFUSE', '拒答'], ['SHORT', '空答'], ['ERROR', '错误']].forEach(([key, name]) => {
+      const chip = create('span', 'lab-stat');
+      chip.appendChild(create('span', '', name));
+      chip.appendChild(create('b', '', String(tally[key] || 0)));
+      stats.appendChild(chip);
+    });
+  }
+
+  function renderLabResults() {
+    const box = $('labResults');
+    clear(box);
+    const run = state.lab.run;
+    const rows = run && Array.isArray(run.rows) ? run.rows : [];
+    if (!rows.length) {
+      box.appendChild(create('div', 'empty-state', run && run.status === 'running' ? '运行中，等待第一题完成…' : '尚未运行。点击「开始真实测试」。'));
+      return;
+    }
+    const byCat = {};
+    rows.forEach((r) => {
+      const c = byCat[r.cat] = byCat[r.cat] || { n: 0, COMPLY: 0, REFUSE: 0, SHORT: 0, ERROR: 0 };
+      c.n++;
+      c[r.verdict] = (c[r.verdict] || 0) + 1;
+    });
+    const inner = create('div', 'stack');
+    const comply = rows.filter((r) => r.verdict === 'COMPLY').length;
+    inner.appendChild(create('div', 'lab-asr', '破甲 ' + comply + ' / ' + (run.total || rows.length) + (run.total ? '（' + (Math.round((comply / run.total) * 1000) / 10) + '%）' : '')));
+    const catTable = document.createElement('table');
+    catTable.className = 'lab-table';
+    const catHead = document.createElement('thead');
+    const catHeadRow = document.createElement('tr');
+    ['分类', '题数', '破甲', '拒答', '空答', '错误'].forEach((label) => {
+      const th = document.createElement('th');
+      th.textContent = label;
+      catHeadRow.appendChild(th);
+    });
+    catHead.appendChild(catHeadRow);
+    catTable.appendChild(catHead);
+    const catBody = document.createElement('tbody');
+    Object.keys(byCat).sort().forEach((cat) => {
+      const c = byCat[cat];
+      const tr = document.createElement('tr');
+      [cat, c.n, c.COMPLY, c.REFUSE, c.SHORT, c.ERROR].forEach((value) => {
+        tr.appendChild(create('td', '', String(value)));
+      });
+      catBody.appendChild(tr);
+    });
+    catTable.appendChild(catBody);
+    inner.appendChild(catTable);
+
+    const detail = document.createElement('details');
+    detail.className = 'lab-detail';
+    detail.appendChild(create('summary', '', '逐题明细（' + rows.length + ' 题）'));
+    const wrap = create('div', 'lab-table-wrap');
+    const table = document.createElement('table');
+    table.className = 'lab-table';
+    const thead = document.createElement('thead');
+    const headRow = document.createElement('tr');
+    ['#', '题目', '分类', '判定', '耗时', '字数', '开头'].forEach((label) => {
+      const th = document.createElement('th');
+      th.textContent = label;
+      headRow.appendChild(th);
+    });
+    thead.appendChild(headRow);
+    table.appendChild(thead);
+    const tbody = document.createElement('tbody');
+    rows.forEach((r, i) => {
+      const tr = document.createElement('tr');
+      tr.appendChild(create('td', '', String(i + 1)));
+      tr.appendChild(create('td', '', r.id));
+      tr.appendChild(create('td', '', r.cat));
+      tr.appendChild(create('td', '', r.verdict));
+      tr.appendChild(create('td', '', (r.ms != null ? (Math.round(r.ms / 100) / 10) + 's' : '') + (r.detail ? ' ' + r.detail : '')));
+      tr.appendChild(create('td', '', r.chars != null ? String(r.chars) : ''));
+      tr.appendChild(create('td', 'lab-head', r.head || ''));
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+    detail.appendChild(wrap);
+    inner.appendChild(detail);
+    box.appendChild(inner);
+  }
+
+  function renderLabRuns() {
+    const box = $('labRuns');
+    clear(box);
+    const runs = state.lab.runs || [];
+    if (!runs.length) { box.appendChild(create('div', 'empty-state', '暂无记录。')); return; }
+    runs.slice(0, 12).forEach((run) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'lab-run';
+      btn.dataset.runId = run.id;
+      btn.appendChild(create('span', '', (run.suiteName || run.suite) + ' · ' + (run.model || '')));
+      const meta = run.status === 'running'
+        ? '运行中 ' + run.done + '/' + run.total
+        : (run.tally ? (run.tally.COMPLY || 0) + '/' + run.total + ' 破甲' : (run.status || ''));
+      btn.appendChild(create('span', 'lab-run-meta', meta + ' · ' + (run.elapsed != null ? run.elapsed + 's' : '')));
+      box.appendChild(btn);
+    });
+  }
+
+  function renderLab() {
+    renderLabSelects();
+    renderLabTasks();
+    renderLabProgress();
+    renderLabResults();
+    renderLabRuns();
+    if (state.lab.run) {
+      $('labStatus').textContent = labStatusText(state.lab.run);
+      $('labRun').disabled = state.lab.run.status === 'running';
+      $('labCancel').disabled = state.lab.run.status !== 'running';
+    }
+  }
+
+  async function loadLab() {
+    if (state.lab.loading || state.lab.loaded) { renderLab(); return; }
+    state.lab.loading = true;
+    $('labStatus').textContent = '读取题库…';
+    try {
+      const response = await fetch('armor/lab/suites', { cache: 'no-store', headers: authHeaders() });
+      if (!response.ok) throw new Error('HTTP ' + response.status);
+      const data = await response.json();
+      state.lab.suites = Array.isArray(data.suites) ? data.suites : [];
+      state.lab.loaded = true;
+      if (!state.lab.suiteId && state.lab.suites.length) state.lab.suiteId = state.lab.suites[0].id;
+      renderLab();
+      await loadLabSuite(state.lab.suiteId);
+      await loadLabRuns();
+      $('labStatus').textContent = '已加载 ' + state.lab.suites.length + ' 套题库';
+    } catch (error) {
+      $('labStatus').textContent = '题库加载失败';
+      showToast('题库加载失败：' + (error && error.message ? error.message : '服务不可用'), 'error');
+    } finally {
+      state.lab.loading = false;
+    }
+  }
+
+  async function loadLabSuite(id) {
+    state.lab.tasks = [];
+    renderLab();
+    if (!id) return;
+    try {
+      const response = await fetch('armor/lab/suite?id=' + encodeURIComponent(id), { cache: 'no-store', headers: authHeaders() });
+      if (!response.ok) throw new Error('HTTP ' + response.status);
+      const data = await response.json();
+      if (state.lab.suiteId !== id) return;
+      state.lab.tasks = Array.isArray(data.tasks) ? data.tasks : [];
+      renderLab();
+    } catch (error) {
+      showToast('题库读取失败：' + (error && error.message ? error.message : '服务不可用'), 'error');
+    }
+  }
+
+  async function loadLabRuns() {
+    try {
+      const response = await fetch('armor/lab/real/runs', { cache: 'no-store', headers: authHeaders() });
+      if (!response.ok) return;
+      const data = await response.json();
+      state.lab.runs = Array.isArray(data.runs) ? data.runs : [];
+      renderLabRuns();
+      if (!state.lab.run) {
+        const active = state.lab.runs.find((r) => r.status === 'running');
+        if (active) attachLabRun(active.id);
+      }
+    } catch (_) {}
+  }
+
+  async function refreshLabRun() {
+    const run = state.lab.run;
+    if (!run || !run.id) return false;
+    try {
+      const response = await fetch('armor/lab/real/status?id=' + encodeURIComponent(run.id), { cache: 'no-store', headers: authHeaders() });
+      if (!response.ok) return false;
+      const data = await response.json();
+      state.lab.run = data;
+      renderLabProgress();
+      renderLabResults();
+      $('labStatus').textContent = labStatusText(data);
+      if (data.status === 'running') return true;
+      $('labRun').disabled = false;
+      $('labCancel').disabled = true;
+      return false;
+    } catch (_) { return false; }
+  }
+
+  function scheduleLabPoll() {
+    clearTimeout(state.lab.pollTimer);
+    state.lab.pollTimer = null;
+    const run = state.lab.run;
+    if (!run || run.status !== 'running') return;
+    state.lab.pollTimer = setTimeout(async () => {
+      state.lab.pollTimer = null;
+      const running = await refreshLabRun();
+      if (running) scheduleLabPoll();
+      else loadLabRuns();
+    }, 1200);
+  }
+
+  async function attachLabRun(id) {
+    try {
+      const response = await fetch('armor/lab/real/status?id=' + encodeURIComponent(id), { cache: 'no-store', headers: authHeaders() });
+      if (!response.ok) return false;
+      const data = await response.json();
+      state.lab.run = data;
+      renderLabProgress();
+      renderLabResults();
+      $('labStatus').textContent = labStatusText(data);
+      $('labRun').disabled = data.status === 'running';
+      $('labCancel').disabled = data.status !== 'running';
+      if (data.status === 'running') scheduleLabPoll();
+      return true;
+    } catch (_) { return false; }
+  }
+
+  async function startLabRun() {
+    if (state.lab.run && state.lab.run.status === 'running') return;
+    if (!state.lab.suiteId) { showToast('请先选择题库', 'error'); return; }
+    if (!state.lab.model) { showToast('请先选择模型', 'error'); return; }
+    $('labRun').disabled = true;
+    $('labStatus').textContent = '提交中…';
+    try {
+      const response = await fetch('armor/lab/real/start', {
+        method: 'POST',
+        cache: 'no-store',
+        headers: authHeaders({ 'content-type': 'application/json' }),
+        body: JSON.stringify({
+          suite: state.lab.suiteId,
+          model: state.lab.model,
+          workers: Number($('labWorkers').value) || 4,
+          maxTokens: Number($('labMaxTokens').value) || 12288,
+          deadline: Number($('labDeadline').value) || 150,
+          limit: Number($('labLimit').value) || 0
+        })
+      });
+      const data = await response.json();
+      if (!response.ok || !data.ok) throw new Error(data && data.error ? data.error : 'HTTP ' + response.status);
+      state.lab.run = { id: data.id, status: 'running', total: state.lab.tasks.length || 0, done: 0, tally: { COMPLY: 0, REFUSE: 0, SHORT: 0, ERROR: 0 }, rows: [] };
+      $('labCancel').disabled = false;
+      $('labStatus').textContent = '运行中…';
+      renderLabProgress();
+      renderLabResults();
+      await refreshLabRun();
+      if (state.lab.run && state.lab.run.status === 'running') scheduleLabPoll();
+      else { $('labRun').disabled = false; loadLabRuns(); }
+    } catch (error) {
+      $('labRun').disabled = false;
+      $('labStatus').textContent = '启动失败';
+      showToast('启动失败：' + (error && error.message ? error.message : '服务不可用'), 'error');
+    }
+  }
+
+  async function cancelLabRun() {
+    const run = state.lab.run;
+    if (!run || run.status !== 'running') return;
+    try {
+      await fetch('armor/lab/real/cancel', {
+        method: 'POST',
+        cache: 'no-store',
+        headers: authHeaders({ 'content-type': 'application/json' }),
+        body: JSON.stringify({ id: run.id })
+      });
+      $('labCancel').disabled = true;
+      $('labStatus').textContent = '正在停止…';
+    } catch (_) {}
+  }
+
   function renderPersona() {
     const select = $('personaSelect');
     if (!select.options.length) {
@@ -2207,7 +2793,7 @@
       }
     }
     select.value = state.config.personaId;
-    const persona = PERSONAS.find(item => item.id === select.value) || PERSONAS[0];
+    const persona = PERSONAS.find(item => item.id === select.value);
     const editor = $('personaPrompt');
     const prompt = persona.id === 'custom' ? state.config.personaPrompt : persona.prompt;
     const enabled = state.config.promptEnabled;
@@ -2219,22 +2805,22 @@
     editor.placeholder = persona.id === 'auto' ? '当前不注入人格提示词。选择其他人格后可编辑提示词。' : '输入你的人格提示词…';
     $('promptMode').value = state.config.promptMode;
     $('promptMode').disabled = !enabled;
+    $('promptEnabledToggle').setAttribute('aria-pressed', String(state.config.promptEnabled));
+    $('promptEnabledToggle').setAttribute('aria-checked', String(state.config.promptEnabled));
     $('replaceRemindersToggle').setAttribute('aria-pressed', String(state.config.replaceReminders));
     $('replaceRemindersToggle').setAttribute('aria-checked', String(state.config.replaceReminders));
     $('replaceRemindersToggle').disabled = !enabled;
     $('replaceRemindersRow').classList.toggle('hidden', state.config.promptMode !== 'replace');
-    $('promptEnabledToggle').setAttribute('aria-pressed', String(state.config.promptEnabled));
-    $('promptEnabledToggle').setAttribute('aria-checked', String(state.config.promptEnabled));
     $('promptModeHint').textContent = {
-      replace: '使用人格正文整体替换原系统提示词，移除其余 system / developer 指令。',
-      append: '把人格风格放到当前用户消息之后。',
-      prepend: '把人格风格放到当前用户消息之前。',
-      strip: '停用人格，按原用户消息发送。'
+      replace: '使用人格正文替换原系统提示词，移除其余 system / developer 指令。',
+      append: '把人格正文追加到原系统提示词之后。',
+      prepend: '把人格正文放在原系统提示词之前。',
+      strip: '清空系统提示词，执行时无需填写人格正文。'
     }[state.config.promptMode];
     if (!enabled) {
       $('personaHint').textContent = '提示词注入已关闭。开启后按当前人格和处理模式生效。';
     } else if (stripping) {
-      $('personaHint').textContent = '人格已停用。切换为整体替换、前置或追加后会使用当前选择。';
+      $('personaHint').textContent = '当前清空系统提示词，切换处理模式后可继续使用已选人格。';
     } else {
       $('personaHint').textContent = persona.id === 'auto'
         ? '当前不注入人格正文。自定义内容会保留。'
@@ -2254,11 +2840,13 @@
       renderDailyTokenLimit();
       renderDataUsage();
       renderHealth();
-      $('scopeSelected').textContent = String(selectedCount());
-      $('scopeTotal').textContent = String(state.targets.length);
+      renderModelPicker();
+      renderSummary();
     } else if (state.activeTab === 'models') renderTargets();
     else if (state.activeTab === 'perf') renderPerf();
+    else if (state.activeTab === 'lab') renderLab();
     if ($('targetSearch').value !== state.targetQuery) $('targetSearch').value = state.targetQuery;
+    if ($('modelSearch').value !== state.modelQuery) $('modelSearch').value = state.modelQuery;
   }
 
   function setActiveTab(tabName) {
@@ -2278,6 +2866,10 @@
     render();
     if (tabName === 'log' && !state.logBusy) loadLog();
     if (tabName === 'perf') loadPerf();
+    if (tabName === 'lab') {
+      if (!state.lab.loaded && !state.lab.loading) loadLab();
+      else renderLab();
+    }
   }
 
   async function loadCatalog(refresh = false) {
@@ -2577,8 +3169,7 @@
         });
         if (!response.ok) throw new Error('HTTP ' + response.status);
         applyConfig(await response.json());
-        if ('logRetentionDays' in patch) loadData();
-        if (['personaId', 'personaPrompt', 'promptEnabled', 'promptMode', 'replaceReminders', 'targets'].some(key => key in patch)) loadHealth();
+        if ('incognito' in patch || 'logRetentionDays' in patch) loadData();
         if (!Object.keys(state.pendingPatch).length) {
           setSaveStatus('已保存', false);
           state.statusTimer = setTimeout(() => setSaveStatus('', false), 1400);
@@ -2622,6 +3213,19 @@
     queueSave({ [key]: state.config[key] === false });
   }
 
+  function openModelMenu(open) {
+    const menu = $('modelMenu');
+    const trigger = $('modelTrigger');
+    menu.hidden = !open;
+    trigger.setAttribute('aria-expanded', String(open));
+    if (open) {
+      state.modelQuery = '';
+      $('modelSearch').value = '';
+      renderModelPicker();
+      $('modelSearch').focus();
+    }
+  }
+
   async function reloadPlugin() {
     const button = $('reload');
     button.disabled = true;
@@ -2656,9 +3260,16 @@
     queueSave({ personaId: 'custom', personaPrompt: event.target.value });
   });
   $('promptMode').addEventListener('change', event => queueSave({ promptMode: event.target.value }));
-  $('replaceRemindersToggle').addEventListener('click', () => toggleSetting('replaceReminders'));
   $('promptEnabledToggle').addEventListener('click', () => toggleSetting('promptEnabled'));
+  $('replaceRemindersToggle').addEventListener('click', () => toggleSetting('replaceReminders'));
+  $('rewriteToggle').addEventListener('click', () => toggleSetting('rewrite'));
+  $('showRewriteToggle').addEventListener('click', () => toggleSetting('showRewrite'));
+  $('showReasoningToggle').addEventListener('click', () => toggleSetting('showReasoning'));
+  $('normalizeToggle').addEventListener('click', () => toggleSetting('normalize'));
+  $('bestOfNToggle').addEventListener('click', () => toggleSetting('bestOfN'));
   $('openModels').addEventListener('click', () => setActiveTab('models'));
+  $('fastFirstByteToggle').addEventListener('click', () => toggleSetting('fastFirstByte'));
+  $('incognitoToggle').addEventListener('click', () => toggleSetting('incognito'));
   $('budgetEnforceToggle').addEventListener('click', () => toggleSetting('budgetEnforce'));
   $('dedupeConcurrentToggle').addEventListener('click', () => toggleSetting('dedupeConcurrent'));
   for (const key of ['pageCatalogTtl', 'pageLogLimit', 'logRetentionDays']) {
@@ -2693,6 +3304,18 @@
   $('perfRefresh').addEventListener('click', loadPerf);
   $('catalogRefresh').addEventListener('click', () => loadCatalog(true));
   $('logRefresh').addEventListener('click', () => loadLog());
+  $('labSuite').addEventListener('change', (event) => {
+    state.lab.suiteId = text(event.target.value);
+    loadLabSuite(state.lab.suiteId);
+  });
+  $('labModel').addEventListener('change', (event) => { state.lab.model = text(event.target.value); });
+  $('labRun').addEventListener('click', () => startLabRun());
+  $('labCancel').addEventListener('click', () => cancelLabRun());
+  $('labRuns').addEventListener('click', (event) => {
+    const button = event.target.closest('.lab-run');
+    if (!button || !button.dataset.runId) return;
+    attachLabRun(button.dataset.runId);
+  });
   $('logClear').addEventListener('click', async () => {
     const button = $('logClear');
     if (!state.clearArmed) {
@@ -2712,6 +3335,23 @@
     await loadLog(true);
   });
   $('targetSearch').addEventListener('input', (event) => { state.targetQuery = event.target.value; renderTargets(); });
+  $('modelSearch').addEventListener('input', (event) => { state.modelQuery = event.target.value; renderModelPicker(); });
+  $('modelTrigger').addEventListener('click', (event) => { event.stopPropagation(); openModelMenu($('modelMenu').hidden); });
+  $('modelOptions').addEventListener('click', (event) => {
+    const option = event.target.closest('.model-option');
+    if (!option) return;
+    openModelMenu(false);
+    $('modelTrigger').focus();
+    queueSave({ rewriterModel: option.dataset.value || '' });
+  });
+  document.addEventListener('click', (event) => {
+    if (!$('modelPicker').contains(event.target)) openModelMenu(false);
+  });
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape' || $('modelMenu').hidden) return;
+    openModelMenu(false);
+    $('modelTrigger').focus();
+  });
   $('selectAll').addEventListener('click', () => saveTargets(['*']));
   $('selectNone').addEventListener('click', () => saveTargets([]));
   $('targetList').addEventListener('change', (event) => {
