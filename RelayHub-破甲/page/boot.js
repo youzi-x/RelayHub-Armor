@@ -20,14 +20,21 @@
     if (said) said.textContent = "正在连接 " + base + " …";
   } catch {}
   let tries = 0;
+  const said = document.getElementById("said");
   const go = () => { try { location.replace(base + "/" + hash); } catch {} };
-  go();
-  // 宿主还没起好时，WebKit 会静默停在带路页；隔 1.5s 再跳，最多 20 次。
+  // 宿主还没起好时，WebKit 会静默停在带路页；隔 1.5s 再跳。
+  // macOS 首次安装可能先下载 Bun，30 秒不够；超过一轮后重新加载本页，
+  // 让 Magpie 再次触发插件宿主启动，而不是永远停在 20/20。
   const timer = setInterval(() => {
     tries += 1;
-    if (tries > 20) { clearInterval(timer); return; }
-    const said = document.getElementById("said");
+    if (tries > 20) {
+      clearInterval(timer);
+      if (said) said.textContent = "本地服务暂未就绪，正在重新触发插件宿主启动…";
+      setTimeout(() => { try { location.reload(); } catch { go(); } }, 1500);
+      return;
+    }
     if (said) said.textContent = "正在等待插件宿主启动… (" + tries + "/20)";
     go();
   }, 1500);
+  go();
 })();

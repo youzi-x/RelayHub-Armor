@@ -2,9 +2,9 @@
 
 面向 Magpie 的 RelayHub 定制插件，提供 RelayHub工作台、人格策略、模型级改写与快捷入口。
 
-🏷️ **当前版本** `1.2.39-relayhub`
+🏷️ **当前版本** `1.2.40-relayhub`
 
-🌐 [RelayHub 中转站](https://relayhubcn.com/) · 💬 [加入游子Ai (RelayHub) QQ群](https://qm.qq.com/q/TEnvpsDDWM) · 📦 [下载完整安装包](https://github.com/youzi-x/RelayHub-Armor/releases/download/1.2.39-relayhub/RelayHub-1.2.39-relayhub.zip) · 📘 [安装教程](./安装教程.md)
+🌐 [RelayHub 中转站](https://relayhubcn.com/) · 💬 [加入游子Ai (RelayHub) QQ群](https://qm.qq.com/q/TEnvpsDDWM) · 📦 [下载完整安装包](https://github.com/youzi-x/RelayHub-Armor/releases/download/1.2.40-relayhub/RelayHub-1.2.40-relayhub.zip) · 📘 [安装教程](./安装教程.md)
 
 ## ✨ 功能
 
@@ -20,7 +20,7 @@
 
 适用于 Windows、Magpie 0.1.5918 或更高版本，以及 Node.js 24.14.1。
 
-从 GitHub Releases 下载完整包 `RelayHub-1.2.39-relayhub.zip` 并解压。同一 Release 的 **Source code (zip)** 也包含完整插件。仓库首页的 **Code → Download ZIP** 中的 `RelayHub-破甲` 文件夹同样可直接安装，根目录其余文件为增量更新素材。
+从 GitHub Releases 下载完整包 `RelayHub-1.2.40-relayhub.zip` 并解压。同一 Release 的 **Source code (zip)** 也包含完整插件。仓库首页的 **Code → Download ZIP** 中的 `RelayHub-破甲` 文件夹同样可直接安装，根目录其余文件为增量更新素材。
 
 在 Magpie 添加解压后直接包含 `package.json` 的文件夹。使用完整包时，也可以运行以下命令。
 
@@ -47,6 +47,6 @@ magpie plugin add 'D:\RelayHub\RelayHub-破甲'
 
 ## 🔄 更新
 
-下载 RelayHub-1.2.39-relayhub.zip，完整退出 Magpie 后，将原插件目录移到备份位置，再把解压后的新版目录放到原路径，再重新启动 Magpie。替换前备份原插件目录和 Magpie 配置。
+下载 RelayHub-1.2.40-relayhub.zip，完整退出 Magpie 后，将原插件目录移到备份位置，再把解压后的新版目录放到原路径，再重新启动 Magpie。替换前备份原插件目录和 Magpie 配置。
 
 完整包可独立安装。增量包的适用基础版本和回退步骤见安装教程。[安装教程](./安装教程.md)
