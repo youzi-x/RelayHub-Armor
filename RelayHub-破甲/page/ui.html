@@ -1719,6 +1719,7 @@
                 <p class="section-note" id="dataUsage" role="status">正在读取…</p>
                 <div class="toolbar-actions">
                   <button class="quiet-button" id="dataRefresh" type="button">刷新占用</button>
+                  <button class="quiet-button" id="logsDownload" type="button">下载详尽日志</button>
                   <button class="quiet-button" id="dataPrune" type="button">清理过期数据</button>
                   <button class="quiet-button" id="metricsClear" type="button">清空性能数据</button>
                 </div>
@@ -1892,6 +1893,55 @@
   // Magpie 的页面在沙箱 iframe 里（来源 null），接口需要带本次启动注入的令牌。
   const ARMOR_TOKEN = window.__ARMOR_PAGE_TOKEN__ || '';
   const authHeaders = (extra) => ARMOR_TOKEN ? { ...(extra || {}), 'x-armor-token': ARMOR_TOKEN } : (extra || {});
+
+  // 沙箱 iframe 没有 allow-downloads，Blob 下载会被拦截：优先把链接交给 Magpie 宿主在系统浏览器打开。
+  let bridgeCallId = 0;
+  function openThroughMagpie(url) {
+    return new Promise((resolve) => {
+      const id = ++bridgeCallId;
+      let settled = false;
+      const finish = (ok) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        window.removeEventListener('message', onMessage);
+        resolve(ok);
+      };
+      const onMessage = (event) => {
+        if (event.source !== window.parent) return;
+        const message = event.data;
+        if (!message || message.magpie !== 1 || message.id !== id) return;
+        finish(!message.error);
+      };
+      const timer = setTimeout(() => finish(false), 900);
+      window.addEventListener('message', onMessage);
+      try { window.parent.postMessage({ magpie: 1, id, method: 'url.open', params: { url } }, '*'); }
+      catch { finish(false); }
+    });
+  }
+
+  async function openExternally(url) {
+    if (window.magpie && typeof window.magpie.open === 'function') {
+      try {
+        const result = await window.magpie.open(url);
+        if (!result || result.ok !== false) return true;
+      } catch {}
+    }
+    if (window.parent !== window) return openThroughMagpie(url);
+    return false;
+  }
+
+  function saveBlobDownload(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    link.rel = 'noopener';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  }
 
   const state = {
     config: {},
@@ -2257,7 +2307,7 @@
   };
   const healthStatusLabels = { ok: '正常', warn: '注意', error: '异常', info: '信息' };
   const dataFileLabels = {
-    rewrites_log: '改写记录', rewrites_cache: '改写缓存', timings: '性能数据',
+    rewrites_log: '改写记录', rewrites_cache: '改写缓存', timings: '性能数据', usage: '用量账本',
     lab_runs: 'Lab 运行', config: '配置文件', log: '改写记录', cache: '改写缓存'
   };
   const byteUnits = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
@@ -2925,13 +2975,13 @@
     }
   }
 
-  async function loadPerf() {
+  async function loadPerf({ silent = false } = {}) {
     const perf = state.perf;
     const request = ++perf.request;
     if (perf.data?.window !== perf.window) perf.data = null;
     perf.loading = true;
     perf.error = '';
-    if (state.activeTab === 'perf') renderPerf();
+    if (state.activeTab === 'perf' && !silent) renderPerf();
 
     let data = perf.data;
     let error = '';
@@ -3025,6 +3075,38 @@
     $('configExport').disabled = $('configImportApply').disabled = busy;
   }
 
+  async function downloadLogs() {
+    const button = $('logsDownload');
+    button.disabled = true;
+    try {
+      const exportUrl = new URL('armor/logs/export', location.href);
+      if (ARMOR_TOKEN) exportUrl.searchParams.set('token', ARMOR_TOKEN);
+      if (window.magpie?.open || window.parent !== window) {
+        const opened = await openExternally(exportUrl.href);
+        if (opened) {
+          showToast('已在系统浏览器开始下载详尽日志');
+          return;
+        }
+      }
+      const response = await fetch('armor/logs/export', { cache: 'no-store', headers: authHeaders() });
+      if (!response.ok) {
+        let failure = null;
+        try { failure = await response.json(); } catch {}
+        throw new Error(text(failure?.error) || 'HTTP ' + response.status);
+      }
+      const blob = await response.blob();
+      const disposition = response.headers.get('content-disposition') || '';
+      const match = disposition.match(/filename="?([^";]+)"?/i);
+      const fallback = 'armor-logs-' + new Date().toISOString().replace(/[:.]/g, '-') + '.json';
+      saveBlobDownload(blob, match ? match[1] : fallback);
+      showToast('详尽日志已下载');
+    } catch (error) {
+      showToast('下载详尽日志失败（' + error.message + '）', 'error');
+    } finally {
+      button.disabled = false;
+    }
+  }
+
   async function exportConfig() {
     const editor = $('configIoText');
     setConfigIoBusy(true);
@@ -3092,6 +3174,8 @@
     state.configSyncBusy = true;
     try {
       const payload = await requestJson('armor/state?view=config');
+      // 日志写入发生在请求链路，页面停在性能页时也要自动刷新，不必重启 Magpie。
+      if (document.visibilityState === 'visible' && state.activeTab === 'perf' && !state.perf.loading) loadPerf({ silent: true });
       if (!canSyncConfig() || saveQueue !== state.saveQueue || revision !== state.configRevision
         || !payload.revision || payload.revision === revision) return;
       applyConfig(payload);
@@ -3291,6 +3375,7 @@
   });
   $('dailyTokenLimit').addEventListener('blur', () => requestAnimationFrame(renderDailyTokenLimit));
   $('dataRefresh').addEventListener('click', loadData);
+  $('logsDownload').addEventListener('click', downloadLogs);
   $('dataPrune').addEventListener('click', () => cleanData(false));
   $('metricsClear').addEventListener('click', () => cleanData(true));
   $('configExport').addEventListener('click', exportConfig);
@@ -3301,7 +3386,7 @@
     state.perf.window = event.currentTarget.value;
     loadPerf();
   });
-  $('perfRefresh').addEventListener('click', loadPerf);
+  $('perfRefresh').addEventListener('click', () => loadPerf());
   $('catalogRefresh').addEventListener('click', () => loadCatalog(true));
   $('logRefresh').addEventListener('click', () => loadLog());
   $('labSuite').addEventListener('change', (event) => {

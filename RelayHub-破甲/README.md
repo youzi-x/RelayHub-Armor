@@ -2,9 +2,9 @@
 
 面向 Magpie 的 RelayHub 定制插件，提供 RelayHub工作台、人格策略、模型级改写与快捷入口。
 
-🏷️ **当前版本** `1.2.41-relayhub`
+🏷️ **当前版本** `1.2.42-relayhub`
 
-🌐 [RelayHub 中转站](https://relayhubcn.com/) · 💬 [加入游子Ai (RelayHub) QQ群](https://qm.qq.com/q/TEnvpsDDWM) · 📦 [下载完整安装包](https://github.com/youzi-x/RelayHub-Armor/releases/download/1.2.41-relayhub/RelayHub-1.2.41-relayhub.zip) · 📘 [安装教程](./安装教程.md)
+🌐 [RelayHub 中转站](https://relayhubcn.com/) · 💬 [加入游子Ai (RelayHub) QQ群](https://qm.qq.com/q/TEnvpsDDWM) · 📦 [下载完整安装包](https://github.com/youzi-x/RelayHub-Armor/releases/download/1.2.42-relayhub/RelayHub-1.2.42-relayhub.zip) · 📘 [安装教程](./安装教程.md)
 
 ## ✨ 功能
 
@@ -17,12 +17,16 @@
 - 提供「RelayHub工作台」，可选用内置题库进行真实模型测试并查看逐题明细。
 - 页面服务默认端口为 3438，避开 Magpie Web 的 3430；默认从 Magpie 的 gateway.json 读取自定义网关端口。
 - 流式等待使用 SSE 注释心跳；透传上游 service_tiers、modalities 等模型能力，安全过滤 400 会进入纠偏重试。
+- 每日 Token 用量写入独立账本 `usage.json`；清空或轮转性能记录不会重置预算，性能页、健康检查和请求拦截读取同一份账本。
+- 页面服务校验 Origin/Host/令牌，限制请求体 1 MiB，畸形 URL 返回 400；流式读取增加空闲超时与单次尝试作用域，慢消费者与超大 SSE 事件会被终止。
+- 设置页「下载详尽日志」可导出环境、健康检查、配置、占用、用量账本、完整性能/改写日志与 Lab 运行记录，全部字符串递归脱敏；性能页每轮同步和回到页面时自动静默刷新。
+- 内置工具执行使用独立工件目录、最小环境变量、字节上限与取消/预算信号；调用方自带的工具调用原样返回客户端，不再被插件误执行。
 
 ## 📥 安装
 
 适用于 Windows、Magpie 0.1.5918 或更高版本，以及 Node.js 24.14.1。
 
-从 GitHub Releases 下载完整包 `RelayHub-1.2.41-relayhub.zip` 并解压。同一 Release 的 **Source code (zip)** 也包含完整插件。仓库首页的 **Code → Download ZIP** 中的 `RelayHub-破甲` 文件夹同样可直接安装，根目录其余文件为增量更新素材。
+从 GitHub Releases 下载完整包 `RelayHub-1.2.42-relayhub.zip` 并解压。同一 Release 的 **Source code (zip)** 也包含完整插件。仓库首页的 **Code → Download ZIP** 中的 `RelayHub-破甲` 文件夹同样可直接安装，根目录其余文件为增量更新素材。
 
 在 Magpie 添加解压后直接包含 `package.json` 的文件夹。使用完整包时，也可以运行以下命令。
 
@@ -49,6 +53,6 @@ magpie plugin add 'D:\RelayHub\RelayHub-破甲'
 
 ## 🔄 更新
 
-下载 RelayHub-1.2.41-relayhub.zip，完整退出 Magpie 后，将原插件目录移到备份位置，再把解压后的新版目录放到原路径，再重新启动 Magpie。替换前备份原插件目录和 Magpie 配置。
+下载 RelayHub-1.2.42-relayhub.zip，完整退出 Magpie 后，将原插件目录移到备份位置，再把解压后的新版目录放到原路径，再重新启动 Magpie。替换前备份原插件目录和 Magpie 配置。
 
 完整包可独立安装。增量包的适用基础版本和回退步骤见安装教程。[安装教程](./安装教程.md)

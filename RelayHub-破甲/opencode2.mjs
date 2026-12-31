@@ -419,7 +419,7 @@ async function setupPlugin(ctx, fn, live) {
     }
     const a = await getAuth(id)
     if (!a && auth.methods?.length !== 0) return {}
-    const fp = current.get(id)?.key + "\0" + fingerprint(a)
+    const fp = a ? (current.get(id)?.key + "\0" + fingerprint(a)) : "local"
     if (loaded?.fp !== fp) {
       const p = Promise.resolve()
         .then(() => auth.loader(() => getAuth(id), providerOf(id)))

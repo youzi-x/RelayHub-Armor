@@ -6,6 +6,7 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, 
 import { randomBytes, randomUUID, createHash } from "node:crypto";
 import { join } from "node:path";
 import { normalizeGatewayURL, resolveGatewayURL } from "./gateway-url.mjs";
+import { usageFileOf, readUsage, seedUsage, usageFromRows } from "./usage-ledger.mjs";
 import { redactSecrets, dayKey, timeMs } from "./privacy.mjs";
 import { PERSONAS, PERSONA_PROMPT_LIMIT } from "./personas.mjs";
 
@@ -120,6 +121,7 @@ export function startArmorService({ home, port, providerId = "", fallbackModels 
   const cacheFile = join(home, "rewrites.json");
   const logFile = join(home, "rewrites.jsonl");
   const timingsFile = join(home, "timings.jsonl");
+  const usageFile = usageFileOf(home);
   const DEFAULTS = {
     personaId: "auto",
     personaPrompt: "",
@@ -339,10 +341,11 @@ export function startArmorService({ home, port, providerId = "", fallbackModels 
   const CORS = {
     "access-control-allow-methods": "GET, POST, OPTIONS",
     "access-control-allow-headers": "content-type, x-armor-token",
-    "access-control-expose-headers": "x-armor-boot",
+    "access-control-expose-headers": "x-armor-boot, content-disposition",
     "access-control-max-age": "600",
   };
   const LOOPBACK_ORIGIN = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i;
+  const LOOPBACK_HOST = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i;
   function corsHeaders(req, preflight = false) {
     const origin = String(req.headers.origin || "");
     // null 来源（沙箱 iframe）只有在带上本次页面令牌时才回显 CORS 头。
@@ -539,11 +542,14 @@ export function startArmorService({ home, port, providerId = "", fallbackModels 
     } catch {}
     return rows;
   };
-  const tokenTotal = (row) => {
-    const num = (v) => Number.isFinite(Number(v)) ? Math.max(0, Number(v)) : 0;
-    const prompt = row && row.promptTokens != null ? num(row.promptTokens)
-      : row && row.cachedTokens != null ? num(row.cachedTokens) : 0;
-    return prompt + (row && row.completionTokens != null ? num(row.completionTokens) : 0);
+  // 每日预算使用独立账本：清空/轮转 timings.jsonl 不会重置今日用量。
+  const todayUsage = (rows = readTimings()) => {
+    const day = dayKey();
+    const saved = readUsage(usageFile, day);
+    if (saved) return saved;
+    const summary = usageFromRows(rows, day);
+    if (summary.requests > 0 || summary.tokens > 0) seedUsage(usageFile, summary);
+    return summary;
   };
   const round = (n, digits = 2) => Number.isFinite(n) ? Math.round(n * 10 ** digits) / 10 ** digits : null;
   const percentileOf = (values, p) => {
@@ -652,18 +658,15 @@ export function startArmorService({ home, port, providerId = "", fallbackModels 
       empty: row.empty === true,
     }));
     const config = readConfig();
-    const today = dayKey();
-    const todayRows = allRows.filter((row) => {
-      const at = rowTime(row);
-      return at > 0 && dayKey(at) === today;
-    });
-    const usedToday = todayRows.reduce((sum, row) => sum + tokenTotal(row), 0);
+    const usage = todayUsage(allRows);
+    const usedToday = usage.tokens;
+    const requestsToday = usage.requests;
     const limit = Number.isFinite(Number(config.dailyTokenLimit)) ? Math.max(0, Number(config.dailyTokenLimit)) : 0;
     const budget = {
       dailyTokenLimit: limit,
       budgetEnforce: config.budgetEnforce === true,
       usedToday,
-      requestsToday: todayRows.length,
+      requestsToday,
       ratio: limit > 0 ? round(usedToday / limit, 4) : null,
       remaining: limit > 0 ? Math.max(0, limit - usedToday) : null,
       enforced: config.budgetEnforce === true && limit > 0,
@@ -705,6 +708,7 @@ export function startArmorService({ home, port, providerId = "", fallbackModels 
       { id: "rewrites_log", bytes: sizeOf(logFile), entries: countLines(logFile) },
       { id: "rewrites_cache", bytes: sizeOf(cacheFile), entries: countJsonEntries(cacheFile) },
       { id: "timings", bytes: sizeOf(timingsFile), entries: countLines(timingsFile) },
+      { id: "usage", bytes: sizeOf(usageFile), entries: existsSync(usageFile) ? 1 : 0 },
       { id: "lab_runs", bytes: lab.bytes, entries: lab.entries },
       { id: "config", bytes: sizeOf(configFile), entries: existsSync(configFile) ? 1 : 0 },
     ];
@@ -833,9 +837,7 @@ export function startArmorService({ home, port, providerId = "", fallbackModels 
     }
     const limit = Number.isFinite(Number(config.dailyTokenLimit)) ? Math.max(0, Number(config.dailyTokenLimit)) : 0;
     if (limit > 0) {
-      const today = dayKey();
-      const used = readTimings().filter((row) => { const at = rowTime(row); return at > 0 && dayKey(at) === today; })
-        .reduce((sum, row) => sum + tokenTotal(row), 0);
+      const used = todayUsage().tokens;
       if (used >= limit) {
         checks.push({
           id: "budget", status: config.budgetEnforce === true ? "error" : "warn", title: "每日预算",
@@ -875,9 +877,115 @@ export function startArmorService({ home, port, providerId = "", fallbackModels 
   };
   try { pruneByRetention(readConfig().logRetentionDays); } catch {}
 
+  // 详尽日志导出：页面、健康检查、配置、占用、账本与原始 JSONL 一次打包；所有字符串递归脱敏。
+  const redactDeep = (value, depth = 0) => {
+    if (depth > 8) return value;
+    if (typeof value === "string") return redactSecrets(value);
+    if (Array.isArray(value)) return value.map((item) => redactDeep(item, depth + 1));
+    if (value && typeof value === "object") {
+      const out = {};
+      for (const [key, item] of Object.entries(value)) out[key] = redactDeep(item, depth + 1);
+      return out;
+    }
+    return value;
+  };
+  const readJsonlExport = (file) => {
+    let text = "";
+    try { text = readFileSync(file, "utf8"); } catch {}
+    const rows = [];
+    const invalid = [];
+    let invalidCount = 0;
+    for (const [index, line] of text.split(/\r?\n/).entries()) {
+      if (!line.trim()) continue;
+      try { rows.push(redactDeep(JSON.parse(line))); }
+      catch {
+        invalidCount += 1;
+        if (invalid.length < 200) invalid.push({ line: index + 1, text: redactSecrets(line.slice(0, 2000)) });
+      }
+    }
+    return { bytes: Buffer.byteLength(text), entries: rows.length, invalidCount, rows, invalid };
+  };
+  const readJsonExport = (file) => {
+    try { return { bytes: sizeOf(file), present: true, value: redactDeep(JSON.parse(readFileSync(file, "utf8"))) }; }
+    catch (error) {
+      const present = existsSync(file);
+      return { bytes: sizeOf(file), present, value: null, error: present ? String(error?.message || error) : "missing" };
+    }
+  };
+  const readLabRunsExport = () => {
+    const runs = [];
+    let invalidCount = 0;
+    try {
+      for (const name of readdirSync(labRunsDir).sort()) {
+        if (!name.endsWith(".json")) continue;
+        try {
+          const run = JSON.parse(readFileSync(join(labRunsDir, name), "utf8"));
+          runs.push({ name, ...redactDeep(run) });
+        } catch { invalidCount += 1; }
+      }
+    } catch {}
+    return { entries: runs.length, invalidCount, runs };
+  };
+  const buildLogsExport = () => {
+    const info = readConfigInfo();
+    const config = info.config;
+    return {
+      format: "armor-detailed-logs",
+      formatVersion: 1,
+      exportedAt: new Date().toISOString(),
+      plugin: { name: PACKAGE_NAME, version: PACKAGE_VERSION },
+      runtime: { platform: process.platform, arch: process.arch, node: process.version, pid: process.pid },
+      health: buildHealth(),
+      config: {
+        revision: info.revision,
+        exists: info.exists,
+        valid: info.valid,
+        error: info.valid ? "" : info.error,
+        values: publicConfigOf(config),
+      },
+      data: dataStats(config),
+      usage: { file: "usage.json", ...readJsonExport(usageFile) },
+      logs: {
+        timings: { file: "timings.jsonl", ...readJsonlExport(timingsFile) },
+        rewrites: { file: "rewrites.jsonl", ...readJsonlExport(logFile) },
+        rewritesCache: { file: "rewrites.json", ...readJsonExport(cacheFile) },
+      },
+      labRuns: { dir: "lab-runs", ...readLabRunsExport() },
+    };
+  };
+
   const BOOT_ID = randomUUID();
-  const current = http.createServer(async (req, res) => {
-    const { pathname, searchParams } = new URL(req.url, "http://127.0.0.1");
+  const readBody = async (req, limit = 1024 * 1024) => {
+    const chunks = [];
+    let bytes = 0;
+    try {
+      for await (const chunk of req) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        bytes += buf.length;
+        if (bytes > limit) {
+          const error = new Error("request body too large");
+          error.statusCode = 413;
+          throw error;
+        }
+        chunks.push(buf);
+      }
+    } catch (error) {
+      if (error?.statusCode) throw error;
+      const wrapped = new Error("request body read failed");
+      wrapped.statusCode = 400;
+      throw wrapped;
+    }
+    return Buffer.concat(chunks).toString("utf8");
+  };
+  const handleRequest = async (req, res) => {
+    let parsedURL;
+    try { parsedURL = new URL(req.url, "http://127.0.0.1"); }
+    catch {
+      res.writeHead(400, { "content-type": "application/json", "cache-control": "no-store" });
+      res.end('{"error":"bad request"}');
+      return;
+    }
+    const { pathname, searchParams } = parsedURL;
     const view = searchParams.get("view");
     // 预检不带页面令牌：只对接口路径放行 sandbox 的 null 来源，预检响应本身不含数据。
     if (req.method === "OPTIONS") {
@@ -885,12 +993,29 @@ export function startArmorService({ home, port, providerId = "", fallbackModels 
       res.end();
       return;
     }
-    // 没有令牌的 null 来源请求一律拒绝（也不回 CORS 头）：页面 HTML 同样受保护，
-    // 别的网页的沙箱 iframe 读不到令牌。
-    if (String(req.headers.origin || "") === "null" && req.headers[TOKEN_HEADER] !== pageToken) {
+    // 回环同源页面直接放行；sandbox iframe 的 null 来源必须带令牌；
+    // 其他来源只允许读取公开接口，写操作与页面 HTML 需要令牌。
+    const origin = String(req.headers.origin || "");
+    // 系统浏览器下载拿不到自定义请求头，只对日志导出接口接受查询参数里的页面令牌。
+    const downloadToken = pathname === "/armor/logs/export" ? String(searchParams.get("token") || "") : "";
+    const hasToken = req.headers[TOKEN_HEADER] === pageToken || (downloadToken.length > 0 && downloadToken === pageToken);
+    const host = String(req.headers.host || "").trim();
+    const hostIsLoopback = !host || LOOPBACK_HOST.test(host);
+    const deny = () => {
       res.writeHead(403, { "content-type": "application/json", "cache-control": "no-store" });
       res.end('{"error":"forbidden"}');
-      return;
+    };
+    let sameOrigin = false;
+    if (origin) {
+      try { sameOrigin = !host || new URL(origin).host === host; } catch { sameOrigin = false; }
+    }
+    if (origin === "null") {
+      if (!hasToken) return deny();
+    } else if (origin) {
+      if (!LOOPBACK_ORIGIN.test(origin)) return deny();
+      if (!sameOrigin && !hasToken && ((req.method !== "GET" && req.method !== "HEAD") || pathname === "/")) return deny();
+    } else if (!hostIsLoopback && !hasToken) {
+      return deny();
     }
     if (req.method === "GET" && pathname === "/") {
       res.writeHead(200, {
@@ -931,6 +1056,25 @@ export function startArmorService({ home, port, providerId = "", fallbackModels 
       res.end(JSON.stringify({ version: 1, exportedAt: new Date().toISOString(), config: publicConfigOf(info.config) }));
       return;
     }
+    if (req.method === "GET" && pathname === "/armor/logs/export") {
+      try {
+        const body = JSON.stringify(buildLogsExport(), null, 2);
+        const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+        res.writeHead(200, {
+          "content-type": "application/json; charset=utf-8",
+          "content-disposition": `attachment; filename="armor-logs-v${PACKAGE_VERSION}-${stamp}.json"`,
+          "content-length": Buffer.byteLength(body),
+          "cache-control": "no-store",
+          "x-armor-boot": BOOT_ID,
+          ...corsHeaders(req),
+        });
+        res.end(body);
+      } catch (error) {
+        res.writeHead(500, { "content-type": "application/json; cache-control: no-store", "x-armor-boot": BOOT_ID, ...corsHeaders(req) });
+        res.end(JSON.stringify({ error: String(error?.message || "failed to build log export") }));
+      }
+      return;
+    }
     if (req.method === "GET" && pathname === "/armor/state" && view === "perf") {
       res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", "x-armor-boot": BOOT_ID, ...corsHeaders(req) });
       res.end(JSON.stringify(buildPerf(searchParams.get("window") || "24h")));
@@ -968,9 +1112,8 @@ export function startArmorService({ home, port, providerId = "", fallbackModels 
       return;
     }
     if (req.method === "POST" && (pathname === "/armor/config" || pathname === "/armor/toggle")) {
-      let raw = "";
-      for await (const chunk of req) raw += chunk;
       try {
+        const raw = await readBody(req);
         const patch = JSON.parse(raw || "{}");
         const next = applyConfigPatch(readConfig(), patch);
         // 原子写之前先校验：坏数据不落盘，readConfig 始终能读回上一个有效版本。
@@ -978,7 +1121,7 @@ export function startArmorService({ home, port, providerId = "", fallbackModels 
         if (Number(next.logRetentionDays) > 0) pruneByRetention(next.logRetentionDays);
       } catch (error) {
         // 落盘失败要如实告诉页面：否则界面会显示已保存，实际配置还是旧的。
-        res.writeHead(400, { "content-type": "application/json", "cache-control": "no-store", ...corsHeaders(req) });
+        res.writeHead(Number(error?.statusCode) || 400, { "content-type": "application/json", "cache-control": "no-store", ...corsHeaders(req) });
         res.end(JSON.stringify({ error: String(error?.message || "invalid config") }));
         return;
       }
@@ -987,9 +1130,8 @@ export function startArmorService({ home, port, providerId = "", fallbackModels 
       return;
     }
     if (req.method === "POST" && pathname === "/armor/config/import") {
-      let raw = "";
-      for await (const chunk of req) raw += chunk;
       try {
+        const raw = await readBody(req);
         const body = JSON.parse(raw || "{}");
         const patch = body && typeof body === "object" && body.config && typeof body.config === "object" ? body.config : body;
         const next = applyConfigPatch({ ...DEFAULTS }, patch);
@@ -998,24 +1140,32 @@ export function startArmorService({ home, port, providerId = "", fallbackModels 
         res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", ...corsHeaders(req) });
         res.end(JSON.stringify(await payload("config", false)));
       } catch (error) {
-        res.writeHead(400, { "content-type": "application/json", "cache-control": "no-store", ...corsHeaders(req) });
+        res.writeHead(Number(error?.statusCode) || 400, { "content-type": "application/json", "cache-control": "no-store", ...corsHeaders(req) });
         res.end(JSON.stringify({ error: String(error?.message || "invalid config") }));
       }
       return;
     }
     if (req.method === "POST" && pathname === "/armor/data/prune") {
-      let raw = "";
-      for await (const chunk of req) raw += chunk;
-      const removed = pruneByRetention(readConfig().logRetentionDays);
-      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", ...corsHeaders(req) });
-      res.end(JSON.stringify({ ok: true, removed }));
+      try {
+        await readBody(req);
+        const removed = pruneByRetention(readConfig().logRetentionDays);
+        res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", ...corsHeaders(req) });
+        res.end(JSON.stringify({ ok: true, removed }));
+      } catch (error) {
+        res.writeHead(Number(error?.statusCode) || 400, { "content-type": "application/json", "cache-control": "no-store", ...corsHeaders(req) });
+        res.end(JSON.stringify({ ok: false, error: String(error?.message || "invalid request") }));
+      }
       return;
     }
     if (req.method === "POST" && pathname === "/armor/data/metrics/clear") {
-      let raw = "";
-      for await (const chunk of req) raw += chunk;
-      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", ...corsHeaders(req) });
-      res.end(JSON.stringify({ ok: clearMetrics() }));
+      try {
+        await readBody(req);
+        res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", ...corsHeaders(req) });
+        res.end(JSON.stringify({ ok: clearMetrics() }));
+      } catch (error) {
+        res.writeHead(Number(error?.statusCode) || 400, { "content-type": "application/json", "cache-control": "no-store", ...corsHeaders(req) });
+        res.end(JSON.stringify({ ok: false, error: String(error?.message || "invalid request") }));
+      }
       return;
     }
     if (req.method === "GET" && pathname === "/armor/lab/suites") {
@@ -1055,36 +1205,43 @@ export function startArmorService({ home, port, providerId = "", fallbackModels 
       return;
     }
     if (req.method === "POST" && pathname === "/armor/lab/real/start") {
-      let raw = "";
-      for await (const chunk of req) raw += chunk;
       try {
+        const raw = await readBody(req);
         const body = JSON.parse(raw || "{}");
         const job = labStartRun(body);
         res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", ...corsHeaders(req) });
         res.end(JSON.stringify({ ok: true, id: job.id }));
       } catch (error) {
-        res.writeHead(400, { "content-type": "application/json", "cache-control": "no-store", ...corsHeaders(req) });
+        res.writeHead(Number(error?.statusCode) || 400, { "content-type": "application/json", "cache-control": "no-store", ...corsHeaders(req) });
         res.end(JSON.stringify({ ok: false, error: String(error?.message || "invalid lab request") }));
       }
       return;
     }
     if (req.method === "POST" && pathname === "/armor/lab/real/cancel") {
-      let raw = "";
-      for await (const chunk of req) raw += chunk;
       try {
+        const raw = await readBody(req);
         const body = JSON.parse(raw || "{}");
         const job = labRuns.get(String(body.id || ""));
         if (job && job.status === "running") job.controller.abort();
         res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", ...corsHeaders(req) });
         res.end(JSON.stringify({ ok: true }));
       } catch (error) {
-        res.writeHead(400, { "content-type": "application/json", "cache-control": "no-store", ...corsHeaders(req) });
+        res.writeHead(Number(error?.statusCode) || 400, { "content-type": "application/json", "cache-control": "no-store", ...corsHeaders(req) });
         res.end(JSON.stringify({ ok: false, error: String(error?.message || "invalid request") }));
       }
       return;
     }
     res.writeHead(404, { "content-type": "application/json", ...corsHeaders(req) });
     res.end('{"error":"not found"}');
+  };
+  const current = http.createServer((req, res) => {
+    handleRequest(req, res).catch((error) => {
+      try { console.error("[armor] request:", error?.message || error); } catch {}
+      try {
+        if (!res.headersSent) res.writeHead(500, { "content-type": "application/json", "cache-control": "no-store" }).end('{"error":"internal error"}');
+        else res.destroy();
+      } catch {}
+    });
   });
   server = current;
   activeSpec = serviceSpec;
