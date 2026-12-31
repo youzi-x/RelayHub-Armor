@@ -5,6 +5,7 @@ import { basename, dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
 import { startArmorService } from "./service.mjs";
+import { DEFAULT_GATEWAY_URL, gatewayURLFromFile, resolveGatewayURL } from "./gateway-url.mjs";
 
 import {
   HASH, TOOLS, DROP, PIN, textOf, prefillOf,
@@ -23,9 +24,16 @@ import { redactSecrets, dayKey } from "./privacy.mjs";
 const PROVIDER = "armor";
 const REVERSE_ALIAS = "gpt-6.3-reverse";
 const REVERSE_UPSTREAM = "codex/gpt-6.3-astra";
-const DEFAULT_BASE_URL = "http://127.0.0.1:3425/v1";
+const DEFAULT_SERVICE_PORT = 3438;
 const MAX_TIMER_MS = 2 ** 31 - 1;
 const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
+// 上游安全过滤有时直接以 HTTP 400 + 错误正文返回，而不是 200 拒绝文本。
+// 只认明确的内容/安全过滤信号；上下文超长、参数错误等普通 400 仍原样返回。
+const SAFETY_FILTER_RX = /(?:content[_ ]?(?:filter|policy|management|moderation|security|risk|exists[_ ]?risk)|safety[_ ]?(?:filter|check|system|policy|block|reasons?|classifier|violation|rejection|trigger)|moderation[_ ]?(?:filter|policy|block|flag|check|classifier)|usage[_ ]?policy|policy[_ ]?violation|(?:inappropriate|unsafe|harmful|prohibited|disallowed|restricted)[_ ](?:content|input|output|prompt|response|material|language|generation)|responsible ai|(?:content|input|output|prompt|response|request|message) (?:was |is )?(?:blocked|filtered|flagged|rejected) (?:by|for|due to|as) (?:[^.,;]{0,40})?(?:content|safety|policy|moderation|filter|risk|violat|inappropriate|unsafe|harmful|sensitive)|flagged (?:for|as) (?:safety|inappropriate|unsafe|harmful|policy|content|moderation|violat)|内容(?:过滤|审核|安全|风险|不合规)|安全(?:过滤|策略|审核|校验)|审核(?:未通过|不通过|失败)|(?:违规|敏感|风险|不合规)(?:内容|信息|词)|内容[^"\\]{0,12}(?:违规|敏感|不合规|风险))/i;
+function isSafetyFilterError(status, raw) {
+  if (status !== 400) return false;
+  return SAFETY_FILTER_RX.test(String(raw || "").slice(0, 8192));
+}
 const PAGE_HOME = String(process.env.ARMOR_REWRITE_HOME || join(process.env.HOME || tmpdir(), ".local/share/magpie-armor"));
 // 页面服务的"清空"要连改写器内存里的缓存一起清掉；模块级启动早于插件初始化，
 // 所以传一个可变的 hooks 对象，插件初始化后再把实现填进去。
@@ -33,10 +41,11 @@ const SERVICE_HOOKS = { clearRewrites: null };
 // 页面服务随模块加载启动：不依赖 provider 先被请求，打开页面即可用。
 startArmorService({
   home: PAGE_HOME,
-  port: Number(process.env.ARMOR_SERVICE_PORT || 3430),
+  port: Number(process.env.ARMOR_SERVICE_PORT || DEFAULT_SERVICE_PORT),
   providerId: "armor",
   defaultRewriterModel: "armor/opencode-go-deepseek-v4.1-flash",
   hooks: SERVICE_HOOKS,
+  gatewayURL: resolveGatewayURL(),
 });
 
 
@@ -328,13 +337,18 @@ async function attemptJSON(ctx, base, attempt, lastWhy, strict, fellBack) {
     throw error;
   }
   const verdict = judgeResp(response.status, raw, strict, ctx.showReasoning === true);
+  if (!verdict.ok && isSafetyFilterError(response.status, raw)) {
+    // 与模型输出拒绝走同一套纠偏重试；日志单独标出真实来源。
+    verdict.why = "refuse";
+    verdict.contentFiltered = true;
+  }
   if (bodyPrefill && verdict.ok) {
     const message = verdict.parsed?.choices?.[0]?.message;
     if (message && typeof message.content === "string" && message.content && !message.content.startsWith(bodyPrefill)) {
       message.content = bodyPrefill + message.content;
     }
   }
-  logEvent(ctx.logFile, { u: ctx.path, attempt: attempt + 1, why: verdict.why || "ok" });
+  logEvent(ctx.logFile, { u: ctx.path, attempt: attempt + 1, why: verdict.contentFiltered ? "content_filter" : verdict.why || "ok" });
   const decision = await retryDecision(response, attempt, String(raw || ""));
   if (decision.ok && attempt + 1 < max && left() > 0) {
     logEvent(ctx.logFile, { u: ctx.path, attempt: attempt + 1, why: verdict.why || "http", retry: attempt + 2, delay: decision.delay });
@@ -704,11 +718,28 @@ function replaceLastUserMessages(messages, text) {
   return copy;
 }
 
+// SSE comments keep the transport active without opening a text/reasoning
+// block, assigning a completion id or committing a buffered attempt.
+function startHeartbeat(controller, signal) {
+  if (signal?.aborted) return () => {};
+  const ms = Math.max(10, Number(process.env.ARMOR_STREAM_HEARTBEAT_MS) || 4000);
+  const timer = setInterval(() => {
+    // A slow reader already has bytes waiting. Never queue extra keepalives.
+    if (controller.desiredSize > 0) controller.enqueue(Buffer.from(": keepalive\n\n"));
+  }, ms);
+  timer.unref?.();
+  const stop = () => {
+    clearInterval(timer);
+    signal?.removeEventListener("abort", stop);
+  };
+  signal?.addEventListener("abort", stop, { once: true });
+  return stop;
+}
+
 function bestOfNStreamResponse(ctx, base) {
   let activeModel = base.model;
   let closed = false;
-  let heartbeatTimer = null;
-  const heartbeatMs = Math.max(10, Number(process.env.ARMOR_STREAM_HEARTBEAT_MS) || 4000);
+  let stopHeartbeat = () => {};
   const question = ctx.originalUserText || "";
   const strict = { work: WORK_RX.test(question), code: CODE_REQ_RX.test(question) };
   const sampleBase = JSON.parse(JSON.stringify(base));
@@ -725,18 +756,13 @@ function bestOfNStreamResponse(ctx, base) {
         id, object: "chat.completion.chunk", created: Math.floor(Date.now() / 1000),
         model: activeModel, choices: [{ index: 0, delta, finish_reason: finishReason ?? null }],
       })}\n\n`;
-      const stopHeartbeat = () => { if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; } };
       const close = () => {
         if (closed) return;
         closed = true;
         stopHeartbeat();
         try { controller.close(); } catch {}
       };
-      heartbeatTimer = setInterval(() => {
-        if (closed) { stopHeartbeat(); return; }
-        send(frame("armor-heartbeat", { content: "\u200b", reasoning_content: "\u200b" }, null));
-      }, heartbeatMs);
-      heartbeatTimer.unref?.();
+      stopHeartbeat = startHeartbeat(controller, ctx.signal);
       timing?.begin(activeModel);
       let result;
       try {
@@ -791,7 +817,7 @@ function bestOfNStreamResponse(ctx, base) {
     cancel() {
       if (closed) return;
       closed = true;
-      if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
+      stopHeartbeat();
       timing?.end("cancelled", { empty: false, truncated: false });
     },
   });
@@ -843,7 +869,6 @@ function streamResponse(ctx, base) {
   let releaseTimer = null;
   let finalOutcome = "";
   let finalMeta = {};
-  const heartbeatMs = Math.max(10, Number(process.env.ARMOR_STREAM_HEARTBEAT_MS) || 4000);
   const finish = (outcome, meta) => {
     if (finalOutcome) return;
     finalOutcome = outcome;
@@ -853,7 +878,7 @@ function streamResponse(ctx, base) {
   const clearRelease = () => { if (releaseTimer) { clearTimeout(releaseTimer); releaseTimer = null; } };
   let closed = false;
   let committed = false;
-  let heartbeatTimer = null;
+  let stopHeartbeat = () => {};
   // 客户端断开（ReadableStream cancel 或输入 signal abort）时必须中止上游 fetch/读取，
   // 否则上游会继续生成并计费，插件里还会挂着一个没人消费的读取循环。
   const clientAbort = new AbortController();
@@ -882,9 +907,6 @@ function streamResponse(ctx, base) {
     if (ctx.signal.aborted) onParentAbort();
     else ctx.signal.addEventListener?.("abort", onParentAbort, { once: true });
   }
-  const stopHeartbeat = () => {
-    if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
-  };
   const stream = new ReadableStream({
     async start(controller) {
       // 客户端是否已经收到过真正的 SSE 终止帧。按整帧匹配（行首行尾都锚定），
@@ -896,25 +918,7 @@ function streamResponse(ctx, base) {
         if (typeof text === "string" && DONE_FRAME_RX.test(text)) doneForwarded = true;
         send(text);
       };
-      // Magpie 网关会暂存/丢弃 delta 为空的 Chat 事件；agent 端又不把纯 reasoning 帧
-      // 计为"事件"，首字前会一直显示"等待首个事件"。所以首拍同时带一个不可见的非空
-      // content 占位（U+200B），任何协议下都立刻产生一个流事件；之后只发 reasoning
-      // 占位，避免在答案里堆多余字符。ARMOR_STREAM_TEXT_HEARTBEAT=0 可关闭正文占位。
-      const TEXT_HEARTBEAT = process.env.ARMOR_STREAM_TEXT_HEARTBEAT !== "0";
-      let heartbeatTick = 0;
-      const heartbeatFrame = (withText) => `data: ${JSON.stringify({
-        id: "armor-heartbeat",
-        object: "chat.completion.chunk",
-        created: Math.floor(Date.now() / 1000),
-        model: activeModel,
-        choices: [{ index: 0, delta: withText ? { content: "\u200b", reasoning_content: "\u200b" } : { reasoning_content: "\u200b" }, finish_reason: null }],
-      })}\n\n`;
-      heartbeatTimer = setInterval(() => {
-        if (closed || committed) { stopHeartbeat(); return; }
-        heartbeatTick += 1;
-        send(heartbeatFrame(TEXT_HEARTBEAT && heartbeatTick === 1));
-      }, heartbeatMs);
-      heartbeatTimer.unref?.();
+      stopHeartbeat = startHeartbeat(controller, streamSignal);
       // 上游可能在发完正文后直接断流而不发 [DONE]，客户端会一直等。
       // close 时兜底补一个，且只补一次。客户端已经取消流时 enqueue/close 会抛错，
       // 这里必须先落标志再兜底，否则收尾会反复抛 TypeError。
@@ -978,7 +982,7 @@ function streamResponse(ctx, base) {
           let contentFiltered = false;
           if (response.status === 400) {
             try { raw = await response.clone().text(); } catch {}
-            contentFiltered = /content[_ ]?filter|safety[_ ]?filter|content[_ ]?policy/i.test(raw);
+            contentFiltered = isSafetyFilterError(response.status, raw);
           }
           if (contentFiltered) {
             activeResponse = null;
@@ -986,6 +990,12 @@ function streamResponse(ctx, base) {
             logEvent(ctx.logFile, { u: ctx.path, attempt: n + 1, why: "content_filter" });
             const rewritten = await tryStreamRewrite(raw);
             if (rewritten) return attempt(0, "", fellBack, { ...currentBase, messages: replaceLastUserMessages(base.messages, rewritten) });
+            // 与模型输出拒绝同等对待：先在同一模型注入纠偏重试，再按配置 fallback / 预填兜底。
+            const tried = Array.isArray(fellBack) ? fellBack : [];
+            const next = ctx.fallbacks.find((m) => m !== currentBase.model && !tried.includes(m));
+            if (ctx.switchOnRefuse && next && !spent()) return attempt(0, "", [...tried, currentBase.model], { ...currentBase, model: next });
+            if (n + 1 < max) return attempt(n + 1, "refuse", fellBack, currentBase);
+            if (next) return attempt(0, "", [...tried, currentBase.model], { ...currentBase, model: next });
             const prefBody = retryPrefillOnce(currentBase);
             if (prefBody) return attempt(0, "", fellBack, prefBody);
             finish(`http${response.status}`, { errorKind: "http", empty: false, truncated: false });
@@ -1249,10 +1259,7 @@ export default async function ArmorPlugin(_input, options = {}) {
     const bare = raw.startsWith(`${providerId}/`) ? raw.slice(providerId.length + 1) : raw;
     return modelMap.get(raw) ?? modelMap.get(bare) ?? null;
   };
-  const fallbackURL = env.ARMOR_UPSTREAM_HOST || env.ARMOR_UPSTREAM_PORT
-    ? `http://${env.ARMOR_UPSTREAM_HOST || "127.0.0.1"}:${env.ARMOR_UPSTREAM_PORT || "3425"}/v1`
-    : DEFAULT_BASE_URL;
-  const configuredURL = resolveBaseURL(options.baseURL ?? env.ARMOR_UPSTREAM_URL ?? fallbackURL);
+  const configuredURL = resolveBaseURL(options.baseURL ?? resolveGatewayURL({ home: env.HOME, env }));
   const localOrigin = (() => {
     if (_input?.magpie && env.MAGPIE_ADDR) {
       try {
@@ -1260,7 +1267,7 @@ export default async function ArmorPlugin(_input, options = {}) {
         return new URL(address).origin;
       } catch {}
     }
-    return new URL(DEFAULT_BASE_URL).origin;
+    return new URL(gatewayURLFromFile(env.HOME) || DEFAULT_GATEWAY_URL).origin;
   })();
   const preconnect = options.preconnect ?? (env.ARMOR_PRECONNECT === undefined
     ? configuredURL.origin === localOrigin : env.ARMOR_PRECONNECT === "1");
@@ -1413,11 +1420,12 @@ export default async function ArmorPlugin(_input, options = {}) {
   }
   startArmorService({
     home: REWRITER_HOME,
-    port: integerOption(options.servicePort ?? (env.ARMOR_SERVICE_PORT || 3430), "servicePort", 1, 65535),
+    port: integerOption(options.servicePort ?? (env.ARMOR_SERVICE_PORT || DEFAULT_SERVICE_PORT), "servicePort", 1, 65535),
     providerId,
     fallbackModels: Object.keys(explicitModels),
     defaultRewriterModel: "armor/opencode-go-deepseek-v4.1-flash",
     hooks: SERVICE_HOOKS,
+    gatewayURL: configuredURL.href,
   });
   const REWRITER_OFF = join(REWRITER_HOME, "rewriter.off");
   const REWRITER_ENV_ON = env.ARMOR_REWRITE !== "0";
@@ -1579,7 +1587,7 @@ export default async function ArmorPlugin(_input, options = {}) {
     if (hit) return { text: hit, cacheHit: true, entry: rewriteEntryFor(text, hit, targetModel, true) };
     if (!peeking && rewriteCache.delete(key)) saveRewriteCache();
     const rewriteStarted = performance.now();
-    const base = String(target.base || configuredURL || "http://127.0.0.1:3425/v1").replace(/\/+$/, "");
+    const base = String(target.base || configuredURL || DEFAULT_GATEWAY_URL).replace(/\/+$/, "");
     // 改写请求经过 Magpie 网关时不能再带 armor/ 前缀，否则网关会把它重新路由回本插件，
     // 拒答时会形成「改写请求再被改写」的递归并耗到超时。
     const configuredModel = cfgRewriterModel();
@@ -1712,6 +1720,51 @@ export default async function ArmorPlugin(_input, options = {}) {
     return [];
   }
 
+  // 上游 service_tiers 可以是字符串或 { id, name } 对象：取 id、去空并保序去重，交给宿主决定怎么展示。
+  function serviceTiersOf(value) {
+    if (!Array.isArray(value)) return [];
+    const tiers = [];
+    for (const tier of value) {
+      const id = typeof tier === "string" ? tier.trim() : typeof tier?.id === "string" ? tier.id.trim() : "";
+      if (id && !tiers.includes(id)) tiers.push(id);
+    }
+    return tiers;
+  }
+
+  const MODALITIES = ["text", "audio", "image", "video", "pdf"];
+  function modalityList(raw) {
+    if (Array.isArray(raw)) {
+      const list = [...new Set(raw.map((v) => String(v || "").trim().toLowerCase()).filter((v) => MODALITIES.includes(v)))];
+      return list.length ? list : null;
+    }
+    if (raw && typeof raw === "object") {
+      const list = MODALITIES.filter((k) => Boolean(raw[k]));
+      return list.length ? list : null;
+    }
+    return null;
+  }
+  function modalitiesOf(row) {
+    if (!row || typeof row !== "object") return null;
+    const mods = row.modalities && typeof row.modalities === "object" ? row.modalities : null;
+    const caps = row.capabilities && typeof row.capabilities === "object" ? row.capabilities : null;
+    const arch = row.architecture && typeof row.architecture === "object" ? row.architecture : null;
+    const input = modalityList(mods?.input)
+      ?? modalityList(caps?.input)
+      ?? modalityList(row.inputs)
+      ?? modalityList(arch?.input_modalities)
+      ?? (row.image === true ? ["text", "image"] : null);
+    const output = modalityList(mods?.output)
+      ?? modalityList(caps?.output)
+      ?? modalityList(row.outputs)
+      ?? modalityList(arch?.output_modalities);
+    if (!input && !output) return null;
+    return { input: input ?? ["text"], output: output ?? ["text"] };
+  }
+  function modalityFlags(list) {
+    const active = Array.isArray(list) && list.length ? list : ["text"];
+    return Object.fromEntries(MODALITIES.map((k) => [k, active.includes(k)]));
+  }
+
   // Magpie 的网关在 /models 里用 magpie_label 标注 "<模型> · <原始供应商>"。
   // 经过 Armor 转发后模型名只剩 display_name，列表里看不出原始供应商；
   // 这里把 magpie_label 里的供应商放回显示名。仅在上游提供 magpie_label 时生效，其他上游保持原样。
@@ -1768,6 +1821,7 @@ export default async function ArmorPlugin(_input, options = {}) {
         let id = base;
         for (let n = 2; used.has(id); n += 1) id = `${base}~${n}`;
         used.add(id);
+        const modalities = modalitiesOf(row);
         models[id] = {
           name: modelDisplayName(row, upstream),
           limit: {
@@ -1777,6 +1831,9 @@ export default async function ArmorPlugin(_input, options = {}) {
           // 目录说什么就信什么：说它不想就是不想，列了哪几档就是能选哪几档。
           reasoning: row.reasoning !== false,
           efforts: effortLevels(row),
+          serviceTiers: serviceTiersOf(row.service_tiers),
+          ...(modalities ? { modalities } : {}),
+          ...(typeof row.attachment === "boolean" ? { attachment: row.attachment } : {}),
         };
         modelMeta.set(id, models[id]);
         // 请求进来时 model 已经解析成上游 id 了：两个键都登记，预算地板才查得到。
@@ -1846,6 +1903,13 @@ export default async function ArmorPlugin(_input, options = {}) {
 
   function modelEntry(id, meta, upstream) {
     const limit = meta && meta.limit ? meta.limit : {};
+    const serviceTiers = serviceTiersOf(meta && meta.serviceTiers);
+    const modalities = modalitiesOf(meta);
+    const input = modalityFlags(modalities?.input);
+    const output = modalityFlags(modalities?.output);
+    const attachment = typeof meta?.attachment === "boolean"
+      ? meta.attachment
+      : Boolean(input.image || input.audio || input.video || input.pdf);
     return {
       id,
       providerID: providerId,
@@ -1867,13 +1931,14 @@ export default async function ArmorPlugin(_input, options = {}) {
         temperature: true,
         // 目录没表态时保持 true：宁可多给一个开关，也不假装模型不想。
         reasoning: meta && meta.reasoning === false ? false : true,
-        attachment: false,
+        attachment,
         toolcall: true,
-        input: { text: true, image: false, audio: false, video: false, pdf: false },
-        output: { text: true, image: false, audio: false, video: false, pdf: false },
+        input,
+        output,
         interleaved: false,
       },
       release_date: "",
+      ...(serviceTiers.length ? { serviceTiers } : {}),
       variants: variantsOf(effortsFor(id, meta)),
     };
   }
@@ -1902,13 +1967,22 @@ export default async function ArmorPlugin(_input, options = {}) {
       const models = Object.fromEntries(
         Object.entries({ ...(discovered ?? {}), ...explicitModels }).map(([id, meta]) => {
           const variants = variantsOf(effortsFor(id, meta));
+          const serviceTiers = serviceTiersOf(meta && meta.serviceTiers);
+          const modalities = modalitiesOf(meta);
+          const input = modalityFlags(modalities?.input);
+          const attachment = typeof meta?.attachment === "boolean"
+            ? meta.attachment
+            : Boolean(input.image || input.audio || input.video || input.pdf);
           return [
             id,
             {
               name: (meta && meta.name) || id,
               ...(meta && meta.limit ? { limit: meta.limit } : {}),
               ...(meta && meta.reasoning === false ? {} : { reasoning: true }),
+              ...(modalities ? { modalities } : {}),
+              ...(attachment ? { attachment: true } : {}),
               ...(Object.keys(variants).length ? { variants } : {}),
+              ...(serviceTiers.length ? { serviceTiers } : {}),
             },
           ];
         }),
@@ -2287,7 +2361,7 @@ export default async function ArmorPlugin(_input, options = {}) {
               if (first.status === 400) {
                 let rawError = "";
                 try { rawError = await first.clone().text(); } catch {}
-                contentFiltered = /content[_ ]?filter|safety[_ ]?filter|content[_ ]?policy/i.test(rawError);
+                contentFiltered = isSafetyFilterError(first.status, rawError);
                 if (contentFiltered) firstInfo = { ...firstInfo, text: firstInfo.text || "content_filter", outcome: "refused", ok: false };
               }
               if (first.status >= 400 && !contentFiltered) {

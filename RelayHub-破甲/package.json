@@ -1,11 +1,12 @@
 {
   "name": "@maimaimai/opencode-armor-auth",
-  "version": "1.2.40-relayhub",
+  "version": "1.2.41-relayhub",
   "description": "RelayHub-破甲 for Magpie, with persona selection and RelayHub workspace tools.",
   "type": "module",
   "main": "./opencode.mjs",
   "files": [
     "index.mjs",
+    "gateway-url.mjs",
     "prompt-armor.mjs",
     "normalize.mjs",
     "privacy.mjs",
@@ -75,7 +76,7 @@
       "file": "page/index.html",
       "icon": "icon.svg",
       "service": {
-        "port": 3430,
+        "port": 3438,
         "option": "servicePort"
       }
     }
