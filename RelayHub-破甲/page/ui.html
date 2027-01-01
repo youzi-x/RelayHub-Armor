@@ -1495,12 +1495,13 @@
   }
 </style>
 <script>
+  // Theme bootstrap: first paint from #theme= (sent by boot.js), then keep in
+  // sync with Magpie's live theme events. The page is also served directly in
+  // a browser, where prefers-color-scheme is the only source.
   (() => {
-    try {
-      const raw = new URLSearchParams(location.hash.slice(1)).get("theme");
-      if (!raw) return;
-      const theme = JSON.parse(raw);
-      const root = document.documentElement;
+    const root = document.documentElement;
+    function apply(theme) {
+      if (!theme || typeof theme !== "object") return;
       if (typeof theme.dark === "boolean") {
         root.dataset.theme = theme.dark ? "dark" : "light";
         root.style.colorScheme = theme.dark ? "dark" : "light";
@@ -1510,7 +1511,68 @@
       for (const [key, value] of Object.entries(theme.tokens || {})) {
         if (value) root.style.setProperty("--magpie-" + key, String(value));
       }
+    }
+    // 1) Hash from boot.js (one-shot first paint before any bridge message).
+    try {
+      const raw = new URLSearchParams(location.hash.slice(1)).get("theme");
+      if (raw) apply(JSON.parse(raw));
     } catch {}
+    // 2) Directly opened in a browser / no Magpie bridge: follow the OS.
+    if (!root.dataset.theme) {
+      try {
+        const mq = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)");
+        if (mq) {
+          const sync = () => { root.dataset.theme = mq.matches ? "light" : "dark"; root.style.colorScheme = mq.matches ? "light" : "dark"; };
+          sync();
+          if (mq.addEventListener) mq.addEventListener("change", sync);
+          else if (mq.addListener) mq.addListener(sync);
+        }
+      } catch {}
+    }
+    // 3) Live theme updates from Magpie's bridge. bridge.js paints the same
+    // tokens on <html>; we mirror them so a wall picture or accent change is
+    // picked up immediately. A raw message listener is also installed for
+    // pages opened without the bridge (e.g. browser preview through the local
+    // service), matching the bridge protocol.
+    const onTheme = (theme) => {
+      try { apply(theme); } catch {}
+    };
+    if (window.magpie && typeof window.magpie.onTheme === "function") {
+      try { window.magpie.onTheme(onTheme); } catch {}
+      try {
+        if (window.magpie.ready && typeof window.magpie.ready.then === "function") {
+          window.magpie.ready.then(onTheme, () => {});
+        }
+      } catch {}
+    }
+    // Magpie's plugin frame: ask the host for the current theme directly. This
+    // still works after boot.js navigates the frame to 127.0.0.1:<port> and the
+    // original _magpie/bridge.js document is gone. Magpie answers `method:
+    // "theme"` with { dark, lang, tokens, wall } and pushes `event: "theme"`
+    // on every theme/accent/wall change.
+    const pendingTheme = new Map();
+    try {
+      window.addEventListener("message", (event) => {
+        if (event.source !== window.parent) return;
+        const message = event.data;
+        if (!message || message.magpie !== 1) return;
+        if (message.event === "theme") { onTheme(message.data); return; }
+        if (message.id && pendingTheme.has(message.id)) {
+          const resolve = pendingTheme.get(message.id);
+          pendingTheme.delete(message.id);
+          if (message.result && typeof message.result === "object") onTheme(message.result);
+          if (typeof resolve === "function") resolve(message.result);
+        }
+      });
+    } catch {}
+    if (window.parent !== window) {
+      try {
+        const id = "armor-theme-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8);
+        pendingTheme.set(id, null);
+        setTimeout(() => pendingTheme.delete(id), 5000);
+        window.parent.postMessage({ magpie: 1, id, method: "theme", params: {} }, "*");
+      } catch {}
+    }
   })();
 </script>
 </head>

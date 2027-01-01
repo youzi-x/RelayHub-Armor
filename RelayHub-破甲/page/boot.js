@@ -3,7 +3,28 @@
   let port = 3438;
   let service = "";
   let theme = null;
-  try { theme = await window.magpie?.ready; } catch {}
+  try {
+    const ready = window.magpie?.ready;
+    if (ready && typeof ready.then === "function") {
+      // 等主题，但不能因为宿主 bridge 异常把带路页永远卡住。
+      theme = await Promise.race([
+        ready,
+        new Promise((resolve) => setTimeout(() => resolve(window.magpie?.theme || null), 1200)),
+      ]);
+    } else {
+      theme = ready || window.magpie?.theme || null;
+    }
+  } catch {
+    try { theme = window.magpie?.theme || null; } catch {}
+  }
+  // 老版宿主只推 event:"theme" 消息、不保证 ready 带主题：顺手记下。
+  try {
+    window.addEventListener("message", (event) => {
+      if (event.source !== window.parent) return;
+      const message = event.data;
+      if (message && message.magpie === 1 && message.event === "theme" && message.data) theme = message.data;
+    });
+  } catch {}
   try {
     const s = window.magpie?.service;
     if (typeof s === "string" && /^https?:\/\//.test(s)) service = s;
